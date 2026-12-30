@@ -333,6 +333,13 @@ public class BlazorPackEncoder {
                         "Expected ',' or '}' in object, got '" + c + "'");
             }
         }
+        // Recognize the extension value that the decoder makes.
+        if (map.size() == 2
+                && map.get("$ext") instanceof Integer
+                && map.get("$hex") instanceof String) {
+            return new MessagePackEncoder.Extension(
+                    (Integer) map.get("$ext"), hexStringToBytes((String) map.get("$hex")));
+        }
         // Recognize {"$bin": "hexstring"} and convert back to byte[].
         if (map.size() == 1 && map.containsKey(BIN_TAG)) {
             Object hexVal = map.get(BIN_TAG);
@@ -356,7 +363,21 @@ public class BlazorPackEncoder {
                 return parsed;
             }
         }
-        return map;
+        return unescapeTagKeys(map);
+    }
+
+    /** Removes one escape sign from a tag name that belongs to the application. */
+    private static Map<String, Object> unescapeTagKeys(Map<String, Object> map) {
+        if (map.size() > 2 || map.keySet().stream().noneMatch(k -> k.matches("\\$\\$+(bin|json|ext|hex)"))) {
+            return map;
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        map.forEach(
+                (key, value) ->
+                        out.put(
+                                key.matches("\\$\\$+(bin|json|ext|hex)") ? key.substring(1) : key,
+                                value));
+        return out;
     }
 
     private Number parseNumber(String s, int[] pos) {
@@ -389,7 +410,8 @@ public class BlazorPackEncoder {
             }
             return l;
         } catch (NumberFormatException e) {
-            return Double.parseDouble(numStr);
+            // A value above the long range can be an unsigned 64 bit integer.
+            return new java.math.BigInteger(numStr);
         }
     }
 

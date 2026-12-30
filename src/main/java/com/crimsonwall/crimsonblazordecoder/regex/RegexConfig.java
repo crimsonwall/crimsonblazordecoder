@@ -57,7 +57,10 @@ public class RegexConfig {
         entries = storage.load();
         if (entries.isEmpty()) {
             entries = RegexStorage.createDefaults();
-            storage.save(entries);
+            // Do not write over a file that exists. The user can repair it.
+            if (!storage.exists()) {
+                storage.save(entries);
+            }
         }
         cachedActiveC2SEntries = null;
         cachedActiveS2CEntries = null;
@@ -93,7 +96,8 @@ public class RegexConfig {
     /**
      * Returns all enabled client-to-server entries with valid compiled patterns.
      *
-     * <p>The result is cached until entries change.
+     * <p>The result is cached until entries change. The cache invalidation and rebuild are
+     * synchronized to prevent TOCTOU races.
      *
      * @return cached list of active C2S regex entries
      */
@@ -102,24 +106,28 @@ public class RegexConfig {
         if (cached != null) {
             return cached;
         }
-        List<RegexEntry> snapshot;
         synchronized (this) {
-            snapshot = new ArrayList<>(entries);
-        }
-        List<RegexEntry> active = new ArrayList<>();
-        for (RegexEntry entry : snapshot) {
-            if (entry.isActiveC2S() && entry.getCompiledPattern() != null) {
-                active.add(entry);
+            // Double-check under lock in case another thread rebuilt the cache
+            cached = cachedActiveC2SEntries;
+            if (cached != null) {
+                return cached;
             }
+            List<RegexEntry> active = new ArrayList<>();
+            for (RegexEntry entry : entries) {
+                if (entry.isActiveC2S() && entry.getCompiledPattern() != null) {
+                    active.add(entry);
+                }
+            }
+            cachedActiveC2SEntries = active;
+            return active;
         }
-        cachedActiveC2SEntries = active;
-        return active;
     }
 
     /**
      * Returns all enabled server-to-client entries with valid compiled patterns.
      *
-     * <p>The result is cached until entries change.
+     * <p>The result is cached until entries change. The cache invalidation and rebuild are
+     * synchronized to prevent TOCTOU races.
      *
      * @return cached list of active S2C regex entries
      */
@@ -128,17 +136,20 @@ public class RegexConfig {
         if (cached != null) {
             return cached;
         }
-        List<RegexEntry> snapshot;
         synchronized (this) {
-            snapshot = new ArrayList<>(entries);
-        }
-        List<RegexEntry> active = new ArrayList<>();
-        for (RegexEntry entry : snapshot) {
-            if (entry.isActiveS2C() && entry.getCompiledPattern() != null) {
-                active.add(entry);
+            // Double-check under lock in case another thread rebuilt the cache
+            cached = cachedActiveS2CEntries;
+            if (cached != null) {
+                return cached;
             }
+            List<RegexEntry> active = new ArrayList<>();
+            for (RegexEntry entry : entries) {
+                if (entry.isActiveS2C() && entry.getCompiledPattern() != null) {
+                    active.add(entry);
+                }
+            }
+            cachedActiveS2CEntries = active;
+            return active;
         }
-        cachedActiveS2CEntries = active;
-        return active;
     }
 }

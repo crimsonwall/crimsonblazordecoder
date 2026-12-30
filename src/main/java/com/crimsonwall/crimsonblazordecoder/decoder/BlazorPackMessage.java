@@ -42,6 +42,18 @@ public class BlazorPackMessage {
     private long timestamp;
     private boolean outgoing;
 
+    // Persistence fields (feature 1.1, 1.2)
+    private int dbId = -1;
+    private volatile boolean marked;
+    private volatile String notes;
+
+    /** The pretty JSON of a message that came from the database, or null. */
+    private String persistedJson;
+
+    // Correlation fields (feature 3.2)
+    private String invocationId;
+    private String method;
+
     /**
      * Keys in {@link #decodedData} that contain raw hex/binary payloads and should be excluded from
      * regex matching to avoid false positives (e.g., SA ID numbers matching long hex digit runs).
@@ -52,6 +64,35 @@ public class BlazorPackMessage {
                     "arg_4_0",
                     "messagePackData",
                     "rawPayload");
+
+    /** Returns the approximate heap size of this message in bytes. */
+    public long estimatedBytes() {
+        long size = 512;
+        size += rawBytes == null ? 0 : rawBytes.length;
+        size += rawPayload == null ? 0 : 2L * rawPayload.length();
+        size += persistedJson == null ? 0 : 2L * persistedJson.length();
+        return size + sizeOf(decodedData, 0) + sizeOf(references, 0);
+    }
+
+    private static long sizeOf(Object value, int depth) {
+        if (value instanceof String) {
+            return 40 + 2L * ((String) value).length();
+        }
+        if (value instanceof byte[]) {
+            return 16 + ((byte[]) value).length;
+        }
+        long size = 16;
+        if (depth < 40 && value instanceof Map) {
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+                size += 32 + sizeOf(entry.getKey(), depth + 1) + sizeOf(entry.getValue(), depth + 1);
+            }
+        } else if (depth < 40 && value instanceof List) {
+            for (Object item : (List<?>) value) {
+                size += 8 + sizeOf(item, depth + 1);
+            }
+        }
+        return size;
+    }
 
     /** Constructs an empty message with the current timestamp. */
     public BlazorPackMessage() {
@@ -242,11 +283,115 @@ public class BlazorPackMessage {
     }
 
     /**
+     * Returns the database row ID for this persisted message.
+     *
+     * @return the DB row ID, or -1 if not persisted
+     */
+    public int getDbId() {
+        return dbId;
+    }
+
+    /**
+     * Sets the database row ID.
+     *
+     * @param dbId the DB row ID
+     */
+    public void setDbId(int dbId) {
+        this.dbId = dbId;
+    }
+
+    /**
+     * Returns whether this message is marked by the user.
+     *
+     * @return {@code true} if marked
+     */
+    public boolean isMarked() {
+        return marked;
+    }
+
+    /**
+     * Sets the marked flag.
+     *
+     * @param marked {@code true} to mark this message
+     */
+    public void setMarked(boolean marked) {
+        this.marked = marked;
+    }
+
+    /**
+     * Returns the user notes attached to this message.
+     *
+     * @return the notes, may be null
+     */
+    public String getNotes() {
+        return notes;
+    }
+
+    /**
+     * Sets the user notes.
+     *
+     * @param notes the notes text
+     */
+    public void setNotes(String notes) {
+        this.notes = notes;
+    }
+
+    /**
+     * Returns the SignalR invocation ID for correlation.
+     *
+     * @return the invocation ID, or null if not applicable
+     */
+    public String getInvocationId() {
+        return invocationId;
+    }
+
+    /**
+     * Sets the SignalR invocation ID.
+     *
+     * @param invocationId the invocation ID
+     */
+    public void setInvocationId(String invocationId) {
+        this.invocationId = invocationId;
+    }
+
+    /**
+     * Returns the extracted method/target name.
+     *
+     * @return the method name, or null
+     */
+    public String getMethod() {
+        return method;
+    }
+
+    /**
+     * Sets the extracted method/target name.
+     *
+     * @param method the method name
+     */
+    public void setMethod(String method) {
+        this.method = method;
+    }
+
+    /**
+     * Sets the pretty JSON that the database saved for this message.
+     *
+     * <p>The database does not save the decoded fields. This text replaces them.
+     *
+     * @param persistedJson the saved JSON
+     */
+    public void setPersistedJson(String persistedJson) {
+        this.persistedJson = persistedJson;
+    }
+
+    /**
      * Converts the decoded message to a pretty-printed JSON string.
      *
      * @return JSON representation of the message
      */
     public String toPrettyJson() {
+        if (persistedJson != null) {
+            return persistedJson;
+        }
         StringBuilder json = new StringBuilder();
         json.append("{\n");
         json.append("  \"messageType\": \"").append(messageType).append("\",\n");
@@ -341,32 +486,35 @@ public class BlazorPackMessage {
      * @return a JSON string containing only decoded, human-readable data fields
      */
     public String toDecodedJson() {
+        if (persistedJson != null) {
+            return decodedPartOfPersistedJson();
+        }
         StringBuilder json = new StringBuilder();
-        json.append("{\n");
+        json.append("{");
 
+        boolean hasDataFields = false;
         if (!decodedData.isEmpty()) {
             List<String> keys = new ArrayList<>(decodedData.keySet());
             boolean first = true;
             for (String key : keys) {
-                if (RAW_DATA_KEYS.contains(key)) continue;
-                Object value = decodedData.get(key);
+                if (isRawKey(key)) {
+                    continue;
+                }
                 if (!first) {
-                    json.append(",\n");
+                    json.append(",");
                 }
                 first = false;
-                json.append("  \"").append(DecoderUtils.escapeJson(key)).append("\": ");
-                appendDecodedJsonValue(json, value, 4);
+                json.append("\n  \"").append(DecoderUtils.escapeJson(key)).append("\": ");
+                appendDecodedJsonValue(json, decodedData.get(key), 4);
             }
-            if (!first) {
-                json.append("\n");
-            }
+            hasDataFields = !first;
         }
 
         if (!references.isEmpty()) {
-            if (!decodedData.isEmpty()) {
-                json.append(",\n");
+            if (hasDataFields) {
+                json.append(",");
             }
-            json.append("  \"references\": [\n");
+            json.append("\n  \"references\": [\n");
             for (int i = 0; i < references.size(); i++) {
                 json.append("    \"")
                         .append(DecoderUtils.escapeJson(references.get(i)))
@@ -377,10 +525,107 @@ public class BlazorPackMessage {
                 json.append("\n");
             }
             json.append("  ]\n");
+        } else if (hasDataFields) {
+            json.append("\n");
         }
 
         json.append("}");
         return json.toString();
+    }
+
+    /** Returns the data and references parts of the saved JSON, without raw binary fields. */
+    private String decodedPartOfPersistedJson() {
+        StringBuilder result = new StringBuilder("{");
+        appendSection(result, "\n  \"data\": {", '{', '}');
+        appendSection(result, "\n  \"references\": [", '[', ']');
+        String text = result.append("\n}").toString();
+        return removeRawFields(text);
+    }
+
+    /** Returns true for a raw data field, also with a batch prefix. */
+    private static boolean isRawKey(String key) {
+        return RAW_DATA_KEYS.contains(key.replaceFirst("^msg[0-9]+_", ""));
+    }
+
+    private static final java.util.regex.Pattern RAW_FIELD =
+            java.util.regex.Pattern.compile(
+                    "\n    \"(?:msg[0-9]+_)?(?:arg_4_1|arg_4_0|messagePackData|rawPayload)\": ");
+
+    /** Removes raw fields. Their values can be one line, a list or a map. */
+    private static String removeRawFields(String text) {
+        java.util.regex.Matcher matcher = RAW_FIELD.matcher(text);
+        int from = 0;
+        StringBuilder out = new StringBuilder();
+        while (matcher.find(from)) {
+            out.append(text, from, matcher.start());
+            from = skipValue(text, matcher.end());
+            if (from < text.length() && text.charAt(from) == ',') {
+                from++;
+            }
+        }
+        return out.append(text.substring(from)).toString();
+    }
+
+    /** Returns the index after the JSON value that starts at the given index. */
+    private static int skipValue(String text, int start) {
+        int depth = 0;
+        boolean inString = false;
+        for (int i = start; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (inString) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == '"') {
+                    inString = false;
+                    if (depth == 0) {
+                        return i + 1;
+                    }
+                }
+            } else if (c == '"') {
+                inString = true;
+            } else if (c == '[' || c == '{') {
+                depth++;
+            } else if (c == ']' || c == '}') {
+                if (depth == 0) {
+                    return i;
+                }
+                if (--depth == 0) {
+                    return i + 1;
+                }
+            } else if (depth == 0 && (c == ',' || c == '\n')) {
+                return i;
+            }
+        }
+        return text.length();
+    }
+
+    /** Appends one section of the saved JSON. A cut section goes to the end of the text. */
+    private void appendSection(StringBuilder out, String header, char open, char close) {
+        int start = persistedJson.indexOf(header);
+        if (start < 0) {
+            return;
+        }
+        int depth = 0;
+        boolean inString = false;
+        int end = persistedJson.length();
+        for (int i = start + header.length() - 1; i < persistedJson.length(); i++) {
+            char c = persistedJson.charAt(i);
+            if (inString) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == '"') {
+                    inString = false;
+                }
+            } else if (c == '"') {
+                inString = true;
+            } else if (c == open) {
+                depth++;
+            } else if (c == close && --depth == 0) {
+                end = i + 1;
+                break;
+            }
+        }
+        out.append(persistedJson, start, end);
     }
 
     /**

@@ -42,13 +42,15 @@ public class MessagePackEncoder {
      *
      * @param value the value to encode (null, Boolean, Number, String, byte[], List, or Map)
      * @return MessagePack-encoded bytes
+     * @throws IllegalArgumentException when the value cannot be encoded completely
      */
     public byte[] encode(Object value) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try {
             encodeValue(out, value, 0);
         } catch (IOException e) {
-            // ByteArrayOutputStream never throws IOException
+            // A cut packet must not be sent. Report the problem to the caller.
+            throw new IllegalArgumentException(e.getMessage(), e);
         }
         return out.toByteArray();
     }
@@ -65,6 +67,14 @@ public class MessagePackEncoder {
             encodeLong(out, (Long) value);
         } else if (value instanceof Integer) {
             encodeInt(out, (Integer) value);
+        } else if (value instanceof java.math.BigInteger) {
+            encodeBig(out, (java.math.BigInteger) value);
+        } else if (value instanceof Double || value instanceof Float) {
+            // Keep a float as a float, also when it has a whole value.
+            out.write(0xcb);
+            writeInt64(out, Double.doubleToRawLongBits(((Number) value).doubleValue()));
+        } else if (value instanceof Extension) {
+            encodeExtension(out, (Extension) value);
         } else if (value instanceof Number) {
             double d = ((Number) value).doubleValue();
             long l = (long) d;
@@ -87,6 +97,50 @@ public class MessagePackEncoder {
         } else {
             // Fallback: encode toString() as a string
             encodeString(out, value.toString());
+        }
+    }
+
+    /** A MessagePack extension value. */
+    public static final class Extension {
+        final int type;
+        final byte[] data;
+
+        Extension(int type, byte[] data) {
+            this.type = type;
+            this.data = data;
+        }
+    }
+
+    private void encodeExtension(ByteArrayOutputStream out, Extension value) throws IOException {
+        int length = value.data.length;
+        int fixed = length == 1 ? 0xd4 : length == 2 ? 0xd5 : length == 4 ? 0xd6
+                : length == 8 ? 0xd7 : length == 16 ? 0xd8 : -1;
+        if (fixed >= 0) {
+            out.write(fixed);
+        } else if (length <= 0xFF) {
+            out.write(0xc7);
+            out.write(length);
+        } else if (length <= 0xFFFF) {
+            out.write(0xc8);
+            out.write((length >> 8) & 0xFF);
+            out.write(length & 0xFF);
+        } else {
+            out.write(0xc9);
+            writeInt32(out, length);
+        }
+        out.write(value.type & 0xFF);
+        out.write(value.data);
+    }
+
+    private void encodeBig(ByteArrayOutputStream out, java.math.BigInteger value)
+            throws IOException {
+        if (value.bitLength() < 64) {
+            encodeLong(out, value.longValue());
+        } else if (value.signum() > 0 && value.bitLength() == 64) {
+            out.write(0xcf);
+            writeInt64(out, value.longValue());
+        } else {
+            throw new IOException("Integer is outside the 64 bit range");
         }
     }
 
@@ -131,6 +185,10 @@ public class MessagePackEncoder {
     }
 
     private void encodeString(ByteArrayOutputStream out, String s) throws IOException {
+        // The marker replaces data that the decoder did not read. Do not send it.
+        if (s.startsWith(MessagePackDecoder.TRUNCATED_PREFIX)) {
+            throw new IOException("The message holds a truncated value and cannot be sent");
+        }
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         if (bytes.length > MAX_STRING_LENGTH) {
             throw new IOException("String too long for MessagePack encoding: " + bytes.length);

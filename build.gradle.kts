@@ -10,6 +10,13 @@ plugins {
 
 description = "Decodes and displays Blazor Pack messages sent over WebSockets in pretty-printed JSON."
 
+// The websocket add-on gives the classes that this add-on compiles against.
+// Use -PwebsocketAddonJar=<path> to select a different file.
+val websocketAddonJar =
+    providers.gradleProperty("websocketAddonJar").getOrElse(
+        "${System.getProperty("user.home")}/.ZAP/plugin/websocket-release-38.zap",
+    )
+
 zapAddOn {
     addOnName.set("Crimson Blazor Decoder")
     addOnStatus.set(AddOnStatus.BETA)
@@ -32,6 +39,18 @@ zapAddOn {
 
 }
 
+// Stop with a clear message when the websocket add-on file is missing.
+tasks.withType<JavaCompile>().configureEach {
+    doFirst {
+        if (!file(websocketAddonJar).exists()) {
+            throw GradleException(
+                "Websocket add-on jar not found: $websocketAddonJar. " +
+                    "Set -PwebsocketAddonJar=<path> to the websocket add-on .zap file.",
+            )
+        }
+    }
+}
+
 repositories {
     mavenCentral()
 }
@@ -50,9 +69,25 @@ tasks.withType<JavaCompile>().configureEach {
 
 dependencies {
     compileOnly("org.zaproxy:zap:2.17.0")
-    compileOnly(files("../../tools/zap-extensions/addOns/websocket/build/libs/websocket-37.jar"))
+    compileOnly(files(websocketAddonJar))
     compileOnly("biz.aQute.bnd:biz.aQute.bnd.annotation:7.2.3")
     compileOnly("com.google.code.findbugs:findbugs-annotations:3.0.1")
+
+    testImplementation("org.zaproxy:zap:2.17.0")
+    testImplementation(files(websocketAddonJar))
+    testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
+    testImplementation("org.mockito:mockito-core:5.14.2")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.10.2")
+}
+
+tasks.test {
+    useJUnitPlatform()
+    // Use a temporary home directory. The tests must not change the real ZAP home.
+    val zapTestHome = layout.buildDirectory.dir("test-zap-home").get().asFile
+    systemProperty("user.home", zapTestHome.absolutePath)
+    systemProperty("crimson.test.zapHome", zapTestHome.absolutePath)
+    systemProperty("java.awt.headless", "true")
+    doFirst { zapTestHome.mkdirs() }
 }
 
 spotless {

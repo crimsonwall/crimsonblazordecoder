@@ -98,12 +98,20 @@ public class RenderBatchDecoder {
         List<StringEntry> strings = new ArrayList<>();
         int i = 0;
         while (i < data.length - 1 && strings.size() < MAX_STRINGS) {
-            int len = data[i] & 0xFF;
-            if (len >= 1 && len <= 127 && i + 1 + len <= data.length) {
+            // .NET writes the length with 7 bits in each byte. The high bit means more bytes.
+            int len = 0;
+            int prefix = 0;
+            int part;
+            do {
+                part = data[i + prefix] & 0xFF;
+                len |= (part & 0x7F) << (7 * prefix);
+                prefix++;
+            } while ((part & 0x80) != 0 && prefix < 3 && i + prefix < data.length);
+            if ((part & 0x80) == 0 && len >= 1 && i + prefix + len <= data.length) {
                 boolean allPrintable = true;
                 boolean hasLetter = false;
-                for (int j = 1; j <= len; j++) {
-                    int b = data[i + j] & 0xFF;
+                for (int j = 0; j < len; j++) {
+                    int b = data[i + prefix + j] & 0xFF;
                     if (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D) {
                         allPrintable = false;
                         break;
@@ -115,11 +123,11 @@ public class RenderBatchDecoder {
                     if (Character.isLetter(b)) hasLetter = true;
                 }
                 if (allPrintable && hasLetter && len > 1) {
-                    String value = new String(data, i + 1, len, StandardCharsets.UTF_8).trim();
+                    String value = new String(data, i + prefix, len, StandardCharsets.UTF_8).trim();
                     if (!value.isEmpty()) {
                         strings.add(new StringEntry(i, value));
                     }
-                    i += 1 + len;
+                    i += prefix + len;
                     continue;
                 }
             }

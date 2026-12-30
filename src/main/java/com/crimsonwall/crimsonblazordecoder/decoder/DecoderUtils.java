@@ -25,6 +25,28 @@ public final class DecoderUtils {
     /** Maximum payload size to process (10 MB). Shared by the extension observer and decoder. */
     public static final int MAX_PAYLOAD_SIZE = 10_485_760;
 
+    /** The deepest JSON nesting that the decoder passes to json-lib. */
+    static final int MAX_JSON_DEPTH = 64;
+
+    /**
+     * Returns true when the text nests brackets too deeply. It also counts brackets in strings,
+     * because json-lib reads some strings as JSON.
+     */
+    static boolean isTooDeep(String text) {
+        int depth = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '[' || c == '{') {
+                if (++depth > MAX_JSON_DEPTH) {
+                    return true;
+                }
+            } else if ((c == ']' || c == '}') && depth > 0) {
+                depth--;
+            }
+        }
+        return false;
+    }
+
     private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
 
     /**

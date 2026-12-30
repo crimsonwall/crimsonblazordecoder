@@ -305,13 +305,16 @@ public class MessagePackDecoder {
                     buffer.position(buffer.limit());
                     return null;
                 }
-                return buffer.getInt();
+                return Integer.toUnsignedLong(buffer.getInt());
             case UINT64:
                 if (buffer.remaining() < 8) {
                     buffer.position(buffer.limit());
                     return null;
                 }
-                return buffer.getLong();
+                long unsigned = buffer.getLong();
+                return unsigned >= 0
+                        ? (Object) unsigned
+                        : new java.math.BigInteger(Long.toUnsignedString(unsigned));
             case INT8:
                 if (!buffer.hasRemaining()) return null;
                 return (int) buffer.get();
@@ -335,22 +338,22 @@ public class MessagePackDecoder {
                 return buffer.getLong();
 
             case EXT8:
-                return decodeExtension(buffer, readUInt8(buffer), depth);
+                return decodeExtension(buffer, readUInt8(buffer));
             case EXT16:
-                return decodeExtension(buffer, readUInt16(buffer), depth);
+                return decodeExtension(buffer, readUInt16(buffer));
             case EXT32:
-                return decodeExtension(buffer, readUInt32(buffer), depth);
+                return decodeExtension(buffer, readUInt32(buffer));
 
             case FIXEXT1:
-                return decodeFixExtension(buffer, 1, depth);
+                return decodeExtension(buffer, 1);
             case FIXEXT2:
-                return decodeFixExtension(buffer, 2, depth);
+                return decodeExtension(buffer, 2);
             case FIXEXT4:
-                return decodeFixExtension(buffer, 4, depth);
+                return decodeExtension(buffer, 4);
             case FIXEXT8:
-                return decodeFixExtension(buffer, 8, depth);
+                return decodeExtension(buffer, 8);
             case FIXEXT16:
-                return decodeFixExtension(buffer, 16, depth);
+                return decodeExtension(buffer, 16);
 
             case STR8:
                 return decodeString(buffer, readUInt8(buffer));
@@ -375,18 +378,38 @@ public class MessagePackDecoder {
         }
     }
 
+    /** The start of the text that replaces a value that is too large or cut. */
+    static final String TRUNCATED_PREFIX = "[crimson-truncated ";
+
+    private static String truncatedMarker(int length) {
+        return TRUNCATED_PREFIX + length + " bytes]";
+    }
+
+    /** Moves past a value that is not read, so the next value starts at the right place. */
+    private static void skip(ByteBuffer buffer, int length) {
+        buffer.position(buffer.position() + Math.min(length, buffer.remaining()));
+    }
+
     private String decodeString(ByteBuffer buffer, int length) {
-        if (length <= 0 || length > buffer.remaining() || length > MAX_STRING_LENGTH) {
+        if (length <= 0) {
             return "";
+        }
+        if (length > buffer.remaining() || length > MAX_STRING_LENGTH) {
+            skip(buffer, length);
+            return truncatedMarker(length);
         }
         byte[] strBytes = new byte[length];
         buffer.get(strBytes);
         return new String(strBytes, StandardCharsets.UTF_8);
     }
 
-    private byte[] decodeBinary(ByteBuffer buffer, int length) {
-        if (length <= 0 || length > buffer.remaining() || length > MAX_BINARY_LENGTH) {
+    private Object decodeBinary(ByteBuffer buffer, int length) {
+        if (length <= 0) {
             return new byte[0];
+        }
+        if (length > buffer.remaining() || length > MAX_BINARY_LENGTH) {
+            skip(buffer, length);
+            return truncatedMarker(length);
         }
         byte[] data = new byte[length];
         buffer.get(data);
@@ -441,177 +464,25 @@ public class MessagePackDecoder {
     }
 
     /**
-     * Decode a MessagePack extension.
-     *
-     * <p>Extensions are in the format: [type (1 byte)][data (n bytes)]
-     *
-     * <p>For Blazor Pack, we skip the extension wrapper and decode the data that follows.
+     * Decodes an extension: one type byte, then the data. The length does not count the type byte.
+     * The result keeps both, so that a resend gives the same bytes.
      */
-    private Map<String, Object> decodeExtension(ByteBuffer buffer, int length, int depth) {
-        int pos = buffer.position();
-        LOGGER.debug(
-                "decodeExtension: length={}, remaining={}, position={}",
-                length,
-                buffer.remaining(),
-                pos);
-
-        if (length > MAX_BINARY_LENGTH) {
-            LOGGER.warn("Extension length {} exceeds max, skipping", length);
-            if (buffer.remaining() >= length) {
-                buffer.position(buffer.position() + length);
-            } else {
-                buffer.position(buffer.limit());
-            }
-            return createErrorMap("Extension too large");
-        }
-
-        // Read the extension type
+    private Map<String, Object> decodeExtension(ByteBuffer buffer, int length) {
+        Map<String, Object> result = new LinkedHashMap<>();
         if (!buffer.hasRemaining()) {
-            Map<String, Object> result = new LinkedHashMap<>();
-            result.put("extensionType", -1);
+            result.put("error", "Insufficient data for extension type");
             return result;
         }
-
-        int type = buffer.get() & 0xFF;
-        LOGGER.debug("Extension type: {}", type);
-
-        // Calculate how many bytes to skip (length includes the type byte we just read)
-        int dataBytes = length - 1;
-
-        if (dataBytes > 0) {
-            if (buffer.remaining() < dataBytes) {
-                LOGGER.warn(
-                        "Not enough bytes for extension data: need={}, have={}",
-                        dataBytes,
-                        buffer.remaining());
-                buffer.position(buffer.limit()); // Consume rest of buffer
-                Map<String, Object> result = new LinkedHashMap<>();
-                result.put("extensionType", type);
-                result.put("error", "Insufficient data");
-                return result;
-            }
-
-            buffer.position(buffer.position() + dataBytes);
-            LOGGER.debug("Skipped {} bytes of extension data", dataBytes);
-        }
-
-        if (buffer.hasRemaining()) {
-            Object nextValue = decodeValue(buffer, depth + 1);
-            LOGGER.debug("Next value after extension: {}", nextValue);
-
-            if (nextValue instanceof Map) {
-                @SuppressWarnings("unchecked")
-                Map<String, Object> result = (Map<String, Object>) nextValue;
-                result.put("extensionType", type);
-                return result;
-            } else if (nextValue instanceof List) {
-                @SuppressWarnings("unchecked")
-                List<Object> list = (List<Object>) nextValue;
-                Map<String, Object> result = new LinkedHashMap<>();
-                result.put("extensionType", type);
-                result.put("array", list);
-                return result;
-            }
-        }
-
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("extensionType", type);
-        result.put("extensionLength", length);
-        return result;
-    }
-
-    /**
-     * Decode a fixed-size MessagePack extension.
-     *
-     * <p>Fixext formats: FIXEXT1 (1+1), FIXEXT2 (1+2), FIXEXT4 (1+4), FIXEXT8 (1+8), FIXEXT16
-     * (1+16)
-     *
-     * <p>For Blazor Pack/SignalR, the extension data often contains or is followed by the actual
-     * MessagePack payload. We try to decode what follows the extension, and if that fails, try to
-     * decode the extension data itself.
-     */
-    private Map<String, Object> decodeFixExtension(ByteBuffer buffer, int dataSize, int depth) {
-        if (!buffer.hasRemaining()) {
-            return createErrorMap("Insufficient data for extension type");
-        }
-
-        int type = buffer.get() & 0xFF;
-
-        // Save position so we can try decoding the extension data itself later
-        int dataStart = buffer.position();
-
-        if (dataSize > 0 && buffer.remaining() < dataSize) {
-            buffer.position(buffer.limit());
-            return createErrorMap("Insufficient data for extension payload");
-        }
-
-        // Skip past the extension data bytes
-        if (dataSize > 0) {
-            buffer.position(buffer.position() + dataSize);
-        }
-
-        // First: try to decode the MessagePack data that follows the extension
-        if (buffer.hasRemaining()) {
-            Object nextValue = decodeValue(buffer, depth + 1);
-            if (nextValue instanceof Map) {
-                @SuppressWarnings("unchecked")
-                Map<String, Object> result = (Map<String, Object>) nextValue;
-                result.put("extensionType", type);
-                return result;
-            } else if (nextValue instanceof List) {
-                @SuppressWarnings("unchecked")
-                List<Object> list = (List<Object>) nextValue;
-                Map<String, Object> result = new LinkedHashMap<>();
-                result.put("extensionType", type);
-                result.put("array", list);
-                return result;
-            }
-        }
-
-        // Second: try to decode the extension data itself as MessagePack
-        if (dataSize > 0) {
-            byte[] extData = new byte[dataSize];
-            int savedPos = buffer.position();
-            buffer.position(dataStart);
-            buffer.get(extData);
-            buffer.position(savedPos);
-
-            try {
-                Object decoded = decode(extData);
-                if (decoded != null) {
-                    Map<String, Object> result = new LinkedHashMap<>();
-                    result.put("extensionType", type);
-                    if (decoded instanceof Map) {
-                        @SuppressWarnings("unchecked")
-                        Map<String, Object> decodedMap = (Map<String, Object>) decoded;
-                        result.putAll(decodedMap);
-                    } else if (decoded instanceof List) {
-                        result.put("array", decoded);
-                    } else {
-                        result.put("value", decoded);
-                    }
-                    return result;
-                }
-            } catch (Exception e) {
-                LOGGER.debug("Could not decode extension data as MessagePack: {}", e.getMessage());
-            }
-
-            // Return raw hex of extension data
-            Map<String, Object> result = new LinkedHashMap<>();
-            result.put("extensionType", type);
-            result.put("extensionHex", DecoderUtils.bytesToHex(extData));
+        int type = buffer.get();
+        result.put("$ext", type);
+        if (length < 0 || length > buffer.remaining() || length > MAX_BINARY_LENGTH) {
+            skip(buffer, Math.max(0, length));
+            result.put("$hex", truncatedMarker(length));
             return result;
         }
-
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("extensionType", type);
-        result.put("dataSize", dataSize);
-        return result;
-    }
-
-    private Map<String, Object> createErrorMap(String error) {
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("error", error);
+        byte[] data = new byte[length];
+        buffer.get(data);
+        result.put("$hex", DecoderUtils.bytesToHex(data));
         return result;
     }
 
@@ -671,14 +542,7 @@ public class MessagePackDecoder {
         } else if (obj instanceof Map) {
             return mapToJson((Map<?, ?>) obj);
         } else if (obj instanceof List) {
-            // Check if this list looks like a Blazor-serialized JSON string
-            List<?> list = (List<?>) obj;
-            if (looksLikeJsonString(list)) {
-                // Convert to JSON string and wrap in special format
-                String jsonStr = listToJson(list);
-                return "{\"$json\":\"" + DecoderUtils.escapeJson(jsonStr) + "\"}";
-            }
-            return listToJson(list);
+            return listToJson((List<?>) obj);
         } else if (obj instanceof byte[]) {
             // Use {"$bin": "hexstring"} format for binary data so it round-trips correctly
             return "{\"$bin\":\"" + DecoderUtils.bytesToHex((byte[]) obj) + "\"}";
@@ -686,127 +550,49 @@ public class MessagePackDecoder {
         return "\"" + obj.toString() + "\"";
     }
 
-    /**
-     * Check if a list appears to be a Blazor-serialized JSON string.
-     *
-     * <p>Blazor serializes JSON strings as MessagePack arrays. We detect this by checking if the
-     * list contains only primitive types (numbers, strings, booleans, null) and maps with string
-     * keys - essentially anything that could be represented in JSON.
-     *
-     * <p>Recursion is bounded by {@code maxDepth} to prevent O(n²) blowup on deeply nested
-     * structures.
-     *
-     * @param list the list to check
-     * @return true if this looks like a serialized JSON string
-     */
-    private boolean looksLikeJsonString(List<?> list) {
-        return looksLikeJsonString(list, 0);
-    }
+    /** A key that the encoder reads as a tag, with any number of escape signs. */
+    private static final java.util.regex.Pattern TAG_KEY =
+            java.util.regex.Pattern.compile("\\$+(bin|json|ext|hex)");
 
-    private boolean looksLikeJsonString(List<?> list, int depth) {
-        if (depth > 4 || list.isEmpty()) {
-            return depth <= 4 && !list.isEmpty();
-        }
-
-        for (Object item : list) {
-            if (item == null || item instanceof String || item instanceof Number
-                    || item instanceof Boolean) {
-                continue;
-            }
-            if (item instanceof List) {
-                if (!looksLikeJsonString((List<?>) item, depth + 1)) {
-                    return false;
-                }
-                continue;
-            }
-            if (item instanceof Map) {
-                @SuppressWarnings("unchecked")
-                Map<?, ?> map = (Map<?, ?>) item;
-                for (Map.Entry<?, ?> entry : map.entrySet()) {
-                    if (!(entry.getKey() instanceof String)) {
-                        return false;
-                    }
-                    if (entry.getValue() instanceof byte[]) {
-                        return false;
-                    }
-                }
-                continue;
-            }
-            return false;
-        }
-
-        return true;
+    /** Returns true for the typed value that {@link #decodeExtension} makes. */
+    private static boolean isExtension(Map<?, ?> map) {
+        return map.size() == 2
+                && map.get("$ext") instanceof Integer
+                && map.get("$hex") instanceof String;
     }
 
     private String mapToJson(Map<?, ?> map) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("{");
+        // An application map can use a tag name. Add one sign, so the encoder keeps the map.
+        boolean escape = map.size() <= 2 && !isExtension(map);
+        StringBuilder sb = new StringBuilder("{");
         boolean first = true;
         for (Map.Entry<?, ?> entry : map.entrySet()) {
             if (!first) {
                 sb.append(", ");
             }
             first = false;
-            sb.append("\"")
-                    .append(DecoderUtils.escapeJson(String.valueOf(entry.getKey())))
-                    .append("\": ");
-            Object value = entry.getValue();
-            if (value instanceof String) {
-                sb.append("\"").append(DecoderUtils.escapeJson((String) value)).append("\"");
-            } else if (value instanceof Map) {
-                sb.append(mapToJson((Map<?, ?>) value));
-            } else if (value instanceof List) {
-                List<?> list = (List<?>) value;
-                if (looksLikeJsonString(list)) {
-                    // Wrap in $json format to preserve it as a JSON string
-                    sb.append("{\"$json\":\"")
-                            .append(DecoderUtils.escapeJson(listToJson(list)))
-                            .append("\"}");
-                } else {
-                    sb.append(listToJson(list));
-                }
-            } else if (value instanceof byte[]) {
-                // Use {"$bin": "hexstring"} format for binary data so it round-trips correctly
-                sb.append("{\"$bin\":\"").append(DecoderUtils.bytesToHex((byte[]) value)).append("\"}");
-            } else {
-                sb.append(toJsonString(value));
+            String key = String.valueOf(entry.getKey());
+            if (escape && TAG_KEY.matcher(key).matches()) {
+                key = "$" + key;
             }
+            sb.append("\"")
+                    .append(DecoderUtils.escapeJson(key))
+                    .append("\": ")
+                    .append(toJsonString(entry.getValue()));
         }
-        sb.append("}");
-        return sb.toString();
+        return sb.append("}").toString();
     }
 
     private String listToJson(List<?> list) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("[");
+        StringBuilder sb = new StringBuilder("[");
         boolean first = true;
         for (Object item : list) {
             if (!first) {
                 sb.append(", ");
             }
             first = false;
-            if (item instanceof String) {
-                sb.append("\"").append(DecoderUtils.escapeJson((String) item)).append("\"");
-            } else if (item instanceof Map) {
-                sb.append(mapToJson((Map<?, ?>) item));
-            } else if (item instanceof List) {
-                List<?> nestedList = (List<?>) item;
-                if (looksLikeJsonString(nestedList)) {
-                    // Wrap in $json format to preserve it as a JSON string
-                    sb.append("{\"$json\":\"")
-                            .append(DecoderUtils.escapeJson(listToJson(nestedList)))
-                            .append("\"}");
-                } else {
-                    sb.append(listToJson(nestedList));
-                }
-            } else if (item instanceof byte[]) {
-                // Use {"$bin": "hexstring"} format for binary data so it round-trips correctly
-                sb.append("{\"$bin\":\"").append(DecoderUtils.bytesToHex((byte[]) item)).append("\"}");
-            } else {
-                sb.append(toJsonString(item));
-            }
+            sb.append(toJsonString(item));
         }
-        sb.append("]");
-        return sb.toString();
+        return sb.append("]").toString();
     }
 }

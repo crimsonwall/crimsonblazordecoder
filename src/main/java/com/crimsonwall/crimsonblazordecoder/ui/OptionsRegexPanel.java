@@ -32,8 +32,10 @@ import javax.swing.AbstractCellEditor;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
+import javax.swing.DefaultCellEditor;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
+import javax.swing.JComboBox;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
@@ -119,6 +121,9 @@ public class OptionsRegexPanel extends AbstractParamPanel {
                     case 1: return String.class;
                     case 2: return Boolean.class;
                     case 3: return Boolean.class;
+                    case 4: return Boolean.class;
+                    case 5: return String.class;
+                    case 6: return String.class;
                     default: return Object.class;
                 }
             }
@@ -127,17 +132,30 @@ public class OptionsRegexPanel extends AbstractParamPanel {
         regexTable.setDefaultEditor(String.class, new RegexCellEditor());
         regexTable.setDefaultRenderer(Boolean.class, new CheckboxRenderer());
         regexTable.setDefaultEditor(Boolean.class, new CheckboxEditor());
-        regexTable.getColumnModel().getColumn(0).setPreferredWidth(150);
-        regexTable.getColumnModel().getColumn(1).setPreferredWidth(350);
-        regexTable.getColumnModel().getColumn(2).setPreferredWidth(60);
-        regexTable.getColumnModel().getColumn(3).setPreferredWidth(60);
 
-        // Toggle all enabled checkboxes when clicking the "C->S" or "S->C" headers
+        // Combo box editors for Risk and Confidence columns (5 and 6)
+        JComboBox<String> riskCombo = new JComboBox<>(new String[]{"Info", "Low", "Medium", "High"});
+        regexTable.getColumnModel().getColumn(5).setCellEditor(
+                new DefaultCellEditor(riskCombo));
+
+        JComboBox<String> confidenceCombo = new JComboBox<>(
+                new String[]{"False Positive", "Low", "Medium", "High", "Confirmed"});
+        regexTable.getColumnModel().getColumn(6).setCellEditor(
+                new DefaultCellEditor(confidenceCombo));
+        regexTable.getColumnModel().getColumn(0).setPreferredWidth(120);
+        regexTable.getColumnModel().getColumn(1).setPreferredWidth(280);
+        regexTable.getColumnModel().getColumn(2).setPreferredWidth(45);
+        regexTable.getColumnModel().getColumn(3).setPreferredWidth(45);
+        regexTable.getColumnModel().getColumn(4).setPreferredWidth(45);
+        regexTable.getColumnModel().getColumn(5).setPreferredWidth(60);
+        regexTable.getColumnModel().getColumn(6).setPreferredWidth(75);
+
+        // Toggle all enabled checkboxes when clicking the "C->S", "S->C", or "Alert" headers
         regexTable.getTableHeader().addMouseListener(new MouseAdapter() {
             @Override
             public void mouseClicked(MouseEvent e) {
                 int col = regexTable.columnAtPoint(e.getPoint());
-                if (col != 2 && col != 3) return;
+                if (col != 2 && col != 3 && col != 4) return;
 
                 boolean newValue = false;
                 for (int i = 0; i < tableModel.getRowCount(); i++) {
@@ -324,7 +342,10 @@ public class OptionsRegexPanel extends AbstractParamPanel {
             Constant.messages.getString("crimsonblazordecoder.options.regex.col.name"),
             Constant.messages.getString("crimsonblazordecoder.options.regex.col.regex"),
             Constant.messages.getString("crimsonblazordecoder.options.regex.col.c2s"),
-            Constant.messages.getString("crimsonblazordecoder.options.regex.col.s2c")
+            Constant.messages.getString("crimsonblazordecoder.options.regex.col.s2c"),
+            Constant.messages.getString("crimsonblazordecoder.options.regex.col.alert"),
+            Constant.messages.getString("crimsonblazordecoder.options.regex.col.risk"),
+            Constant.messages.getString("crimsonblazordecoder.options.regex.col.confidence")
         };
 
         private List<RegexEntry> entries = new ArrayList<>();
@@ -357,6 +378,9 @@ public class OptionsRegexPanel extends AbstractParamPanel {
                 case 1: return entry.getPattern();
                 case 2: return entry.isActiveC2S();
                 case 3: return entry.isActiveS2C();
+                case 4: return entry.isRaiseAlert();
+                case 5: return riskToString(entry.getAlertRisk());
+                case 6: return confidenceToString(entry.getAlertConfidence());
                 default: return null;
             }
         }
@@ -386,6 +410,9 @@ public class OptionsRegexPanel extends AbstractParamPanel {
                     break;
                 case 2: entry.setActiveC2S((Boolean) value); break;
                 case 3: entry.setActiveS2C((Boolean) value); break;
+                case 4: entry.setRaiseAlert((Boolean) value); break;
+                case 5: entry.setAlertRisk(stringToRisk((String) value)); break;
+                case 6: entry.setAlertConfidence(stringToConfidence((String) value)); break;
             }
             fireTableCellUpdated(rowIndex, columnIndex);
             updateConfigFromTable();
@@ -409,6 +436,46 @@ public class OptionsRegexPanel extends AbstractParamPanel {
         public void setEntries(List<RegexEntry> entries) {
             this.entries = new ArrayList<>(entries);
             fireTableDataChanged();
+        }
+
+        private String riskToString(int risk) {
+            switch (risk) {
+                case com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertRisk.INFO: return "Info";
+                case com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertRisk.LOW: return "Low";
+                case com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertRisk.HIGH: return "High";
+                default: return "Medium";
+            }
+        }
+
+        private int stringToRisk(String s) {
+            if (s == null) return com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertRisk.MEDIUM;
+            switch (s.toLowerCase()) {
+                case "info": return com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertRisk.INFO;
+                case "low": return com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertRisk.LOW;
+                case "high": return com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertRisk.HIGH;
+                default: return com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertRisk.MEDIUM;
+            }
+        }
+
+        private String confidenceToString(int confidence) {
+            switch (confidence) {
+                case com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertConfidence.FALSE_POSITIVE: return "False Positive";
+                case com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertConfidence.LOW: return "Low";
+                case com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertConfidence.HIGH: return "High";
+                case com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertConfidence.CONFIRMED: return "Confirmed";
+                default: return "Medium";
+            }
+        }
+
+        private int stringToConfidence(String s) {
+            if (s == null) return com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertConfidence.MEDIUM;
+            switch (s.toLowerCase()) {
+                case "false positive": return com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertConfidence.FALSE_POSITIVE;
+                case "low": return com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertConfidence.LOW;
+                case "high": return com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertConfidence.HIGH;
+                case "confirmed": return com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertConfidence.CONFIRMED;
+                default: return com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertConfidence.MEDIUM;
+            }
         }
     }
 

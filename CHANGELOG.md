@@ -2,6 +2,57 @@
 
 All notable changes to this add-on will be documented in this file.
 
+## [2.0.1] - 2026-12-30
+
+### Fixed
+- The live listener no longer drops most binary frames under 128 bytes.
+- Deeply nested JSON no longer stops the WebSocket thread.
+- Regex rules check every message of a batched frame.
+- Render batch strings longer than 127 characters are read completely.
+- A long token no longer makes regex rules skip. A skipped rule is logged.
+- The message list has a 200 MB limit. The decoder no longer keeps `messagePackData`.
+- Large values show a truncation marker. A cut message cannot be sent.
+- Modify and resend keeps unsigned integers, whole floats, extensions and tag-like keys. The
+  editor no longer shows `$json` wrappers.
+- The message table does not render traffic as HTML. The Modify tab keeps your text.
+- "Decode All" runs in the background, uses the live filter and skips stored messages.
+- The diff is skipped above 3000 lines. Long method names no longer stop persistence.
+- A rules file that cannot be read is kept. Export files are private to the owner.
+- ZAP now accepts regex alerts. Each alert uses the WebSocket handshake message and its URI. ZAP gets no alert when there is no handshake.
+- The extension now saves messages to the session database and loads them at startup and after a session change. The table was never created before.
+- Loaded messages show their saved JSON. Loading raises no alerts.
+- The API, regex alerts and export now work in daemon mode. Regex checks run on a background thread.
+- In daemon mode, the export scope "filtered" gives all messages, because there are no filters.
+- Unload now removes the database listener.
+- Marks and notes on the first saved message are now stored.
+- You can set the websocket add-on file for the build with `-PwebsocketAddonJar=<path>`.
+
+## 2.0.0 - 2026-05-30
+
+### Added
+- **Filter & Search Bar**: Toolbar with message type filter, direction filter, marked-only and regex-hits-only checkboxes, and free-text search across method names, summaries, and decoded JSON
+- **Session Persistence**: Decoded messages persist to the ZAP session database (HSQLDB) so they survive restarts and session hand-offs. Messages are GZIP-compressed for storage with a 10K message retention cap
+- **Marks & Notes Persistence**: Mark/unmark state and per-message free-text notes are persisted alongside messages. Notes tab added to the detail panel with Save button
+- **Regex → ZAP Alerts**: Regex rules can now raise proper ZAP Alerts (configurable risk/confidence levels). De-duplicated by rule, channel, and evidence. New "Alert", "Risk", and "Confidence" columns in the regex options panel
+- **Historical Decode**: Right-click actions in the WebSocket tab — "Decode as Blazor Pack" for selected messages and "Decode All Blazor Frames" for bulk decode of stored traffic
+- **Invocation ↔ Completion Correlation**: SignalR invocationId is tracked to pair Invocations with Completions. New "Correlation" column in the message table with "Go to Correlated Message" popup action
+- **Bulk & Report Export**: Dropdown export menu supporting all/marked/filtered messages as JSON, NDJSON, or HTML summary report (counts per type, unique methods, circuit IDs, regex findings)
+- **ZAP API**: CrimsonBlazorDecoderAPI (ApiImplementor) with views for messages, message count, regex findings, and actions for clear and export. Fixes the dangling apiClientGen reference in the build config
+- **Passive Scan Rule**: BlazorRegexPassiveScanRule wraps the regex engine as a WebSocket passive scan rule for integration with ZAP's standard passive-scan pipeline
+- **RENDER_BATCH Diff View**: Diff tab for consecutive RENDER_BATCH messages on the same circuit showing line-based additions, removals, and unchanged content with color coding
+
+### Changed
+- BlazorPackMessage now tracks dbId, marked, notes, invocationId, and method fields
+- BlazorPackDecoder sets invocationId and method on Invocation and Completion messages for both JSON and MessagePack formats
+- RegexEntry extended with raiseAlert, alertRisk, and alertConfidence fields
+- RegexStorage persists new alert fields; default rules for AWS, GitHub, GitLab, JWT, and Private Key now have raiseAlert=true with High risk
+- OptionsRegexPanel expanded from 4 to 7 columns with combo box editors for risk/confidence levels
+- ExtensionCrimsonBlazorDecoder registers database listener, API implementor, popup menus, and alert helper
+- Status bar shows filtered count vs total when filters are active
+- Mark/unmark actions now persist to the database immediately
+- Clear action clears both in-memory messages and the database
+- Version bumped from 1.0.2 to 2.0.0
+
 ## 1.0.3 - 2026-05-07
 
 ### Fixed

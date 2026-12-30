@@ -60,6 +60,7 @@ public class BlazorPackDecoder {
     private static final int MAX_VARINT_VALUE = DecoderUtils.MAX_PAYLOAD_SIZE;
     private static final int MAX_VARINT_BYTES = 5; // 5 bytes max for a valid VarInt
     private static final int MAX_TRY_DECODE_SIZE = 4096; // Max bytes for tryDecodeAsString
+    private static final int MAX_BATCHED_MESSAGES = 500;
     private static final int MAX_LIST_ELEMENTS = 500; // Max elements to process in addListElements
 
     // Blazor-specific identifiers
@@ -94,10 +95,46 @@ public class BlazorPackDecoder {
             }
 
             return result;
-        } catch (Exception e) {
-            LOGGER.debug("Failed to decode Blazor Pack message: {}", e.getMessage());
+        } catch (Exception | StackOverflowError e) {
+            LOGGER.debug("Failed to decode Blazor Pack message: {}", e.toString());
             return null;
         }
+    }
+
+    /** Returns the last message that is not a ping. It gives the table its type and method. */
+    private static int primaryIndex(List<BlazorPackMessage> parsed) {
+        for (int i = parsed.size() - 1; i >= 0; i--) {
+            Map<String, Object> data = parsed.get(i).getDecodedData();
+            boolean ping =
+                    "Ping".equals(data.get("signalRType"))
+                            || Boolean.TRUE.equals(data.get("ping"));
+            if (!ping) {
+                return i;
+            }
+        }
+        return parsed.size() - 1;
+    }
+
+    /** Adds the fields of one parsed message. The prefix keeps the fields of each one apart. */
+    private static void copyFields(
+            BlazorPackMessage from, BlazorPackMessage to, String prefix) {
+        from.getDecodedData().forEach((key, value) -> to.addDecodedField(prefix + key, value));
+        from.getReferences().forEach(to::addReference);
+        if (prefix.isEmpty()) {
+            to.setMessageType(from.getMessageType());
+            to.setMethod(from.getMethod());
+            to.setInvocationId(from.getInvocationId());
+        } else if (from.getMethod() != null) {
+            to.addDecodedField(prefix + "method", from.getMethod());
+        }
+    }
+
+    /** Parses a JSON object after a depth check. */
+    private static JSONObject parseObject(String text) {
+        if (DecoderUtils.isTooDeep(text)) {
+            throw new IllegalArgumentException("JSON nesting is too deep");
+        }
+        return JSONObject.fromObject(text);
     }
 
     /**
@@ -114,20 +151,32 @@ public class BlazorPackDecoder {
 
         // Split by record separator if present
         String[] records = text.split(TEXT_RECORD_SEPARATOR);
-        boolean atLeastOneParsed = false;
-        for (int i = 0; i < records.length; i++) {
-            String record = records[i];
+        List<BlazorPackMessage> parsed = new ArrayList<>();
+        for (String record : records) {
             if (record.isEmpty()) {
                 continue;
             }
 
-            // Parse JSON message
+            // Parse each record into its own message, so that no record hides another one.
             try {
-                JSONObject json = JSONObject.fromObject(record);
-                parseSignalRMessage(json, message);
-                atLeastOneParsed = true;
+                JSONObject json = parseObject(record);
+                BlazorPackMessage one = new BlazorPackMessage();
+                parseSignalRMessage(json, one);
+                if (parsed.size() < MAX_BATCHED_MESSAGES) {
+                    parsed.add(one);
+                }
             } catch (Exception e) {
                 // Record is not valid JSON - will mark as UNKNOWN below
+            }
+        }
+        boolean atLeastOneParsed = !parsed.isEmpty();
+        if (atLeastOneParsed) {
+            int main = primaryIndex(parsed);
+            copyFields(parsed.get(main), message, "");
+            for (int i = 0; i < parsed.size(); i++) {
+                if (i != main) {
+                    copyFields(parsed.get(i), message, "msg" + i + "_");
+                }
             }
         }
 
@@ -243,7 +292,7 @@ public class BlazorPackDecoder {
             LOGGER.debug("Binary data message JSON: {}", jsonStr);
 
             try {
-                JSONObject json = JSONObject.fromObject(jsonStr);
+                JSONObject json = parseObject(jsonStr);
                 parseSignalRMessage(json, message);
             } catch (Exception e) {
                 // Not valid JSON, store as base64
@@ -349,12 +398,23 @@ public class BlazorPackDecoder {
             String jsonStr = msgPackDecoder.toJsonString(decoded);
             message.setRawPayload(jsonStr);
 
-            // Use the last hub message for SignalR type detection; it is usually the most specific
-            // when multiple messages are batched together in one frame.
-            List<Object> primaryMsg = hubMessages.isEmpty() ? null : hubMessages.get(hubMessages.size() - 1);
-
-            if (primaryMsg != null) {
-                parseMessagePackList(primaryMsg, message);
+            if (!hubMessages.isEmpty()) {
+                // Check every message in the frame. The regex rules read the fields of all.
+                List<BlazorPackMessage> parsed = new ArrayList<>();
+                for (List<Object> hubMessage :
+                        hubMessages.subList(
+                                0, Math.min(hubMessages.size(), MAX_BATCHED_MESSAGES))) {
+                    BlazorPackMessage one = new BlazorPackMessage();
+                    parseMessagePackList(hubMessage, one);
+                    parsed.add(one);
+                }
+                int main = primaryIndex(parsed);
+                copyFields(parsed.get(main), message, "");
+                for (int i = 0; i < parsed.size(); i++) {
+                    if (i != main) {
+                        copyFields(parsed.get(i), message, "msg" + i + "_");
+                    }
+                }
             } else if (decoded instanceof Map) {
                 @SuppressWarnings("unchecked")
                 Map<String, Object> map = (Map<String, Object>) decoded;
@@ -364,7 +424,6 @@ public class BlazorPackDecoder {
                 message.setMessageType(BlazorPackMessageType.UNKNOWN);
             }
 
-            message.addDecodedField("messagePackData", decoded);
 
         } catch (Exception e) {
             LOGGER.error("Error decoding MessagePack message: {}", e.getMessage(), e);
@@ -512,10 +571,10 @@ public class BlazorPackDecoder {
         if (hubMessages.size() == 1 && firstPrefix instanceof Map) {
             @SuppressWarnings("unchecked")
             Map<String, Object> prefixMap = (Map<String, Object>) firstPrefix;
-            if (prefixMap.containsKey("extensionType")) {
+            if (prefixMap.containsKey("$ext")) {
                 message.addDecodedField(
                         "prefixExtensionType",
-                        String.valueOf(prefixMap.get("extensionType")));
+                        String.valueOf(prefixMap.get("$ext")));
             }
         }
 
@@ -662,6 +721,13 @@ public class BlazorPackDecoder {
             case 3: // Completion
                 message.setMessageType(BlazorPackMessageType.COMPLETION);
                 message.addDecodedField("signalRType", "Completion");
+                // SignalR Completion format: [3, headers, invocationId, resultKind, result?]
+                if (list.size() > 2) {
+                    Object idObj = list.get(2);
+                    if (idObj instanceof String && !((String) idObj).isEmpty()) {
+                        message.setInvocationId((String) idObj);
+                    }
+                }
                 addListElements(list, message);
                 break;
             case 4: // StreamInvocation
@@ -697,12 +763,13 @@ public class BlazorPackDecoder {
     private void parseMessagePackInvocation(List<Object> list, BlazorPackMessage message) {
         String target = null;
         List<Object> arguments = null;
+        String invocationId = null;
 
-        // Find target (string) and arguments (list) in the array
+        // Find target (string), arguments (list), and invocationId in the array
         for (Object item : list) {
             if (item instanceof String && target == null) {
                 String str = (String) item;
-                // Skip header maps and invocation IDs - target is a method name
+                // Skip header maps - target is a method name
                 if (!str.isEmpty() && !str.equals("null")) {
                     target = str;
                 }
@@ -715,8 +782,18 @@ public class BlazorPackDecoder {
             }
         }
 
+        // SignalR MessagePack Invocation format: [1, headers, invocationId, target, args]
+        // invocationId is at index 2 (can be null/empty string for non-streaming)
+        if (list.size() > 2) {
+            Object idObj = list.get(2);
+            if (idObj instanceof String && !((String) idObj).isEmpty()) {
+                invocationId = (String) idObj;
+            }
+        }
+
         if (target != null) {
             message.addDecodedField("method", target);
+            message.setMethod(target);
 
             if (target.contains("RenderBatch") || target.contains("renderBatch")) {
                 message.setMessageType(BlazorPackMessageType.RENDER_BATCH);
@@ -740,6 +817,10 @@ public class BlazorPackDecoder {
             message.addDecodedField("arguments", arguments);
         }
 
+        if (invocationId != null) {
+            message.setInvocationId(invocationId);
+        }
+
         // Add remaining elements
         addListElements(list, message);
     }
@@ -755,12 +836,14 @@ public class BlazorPackDecoder {
                         || str.contains("updateRootComponents")) {
                     message.setMessageType(BlazorPackMessageType.RENDER_BATCH);
                     message.addDecodedField("method", str);
+                    message.setMethod(str);
                     addListElements(list, message);
                     return;
                 }
                 if (str.contains("StartCircuit")) {
                     message.setMessageType(BlazorPackMessageType.CIRCUIT_START);
                     message.addDecodedField("method", str);
+                    message.setMethod(str);
                     addListElements(list, message);
                     return;
                 }
@@ -920,7 +1003,7 @@ public class BlazorPackDecoder {
             String text = new String(payload, StandardCharsets.UTF_8);
             LOGGER.debug("Trying to parse as JSON: {}", text);
 
-            JSONObject json = JSONObject.fromObject(text);
+            parseObject(text);
             BlazorPackMessage result = decodeTextMessage(payload);
             // Preserve binary flag and raw bytes from the outer wrapper
             result.setBinary(true);
@@ -1003,6 +1086,7 @@ public class BlazorPackDecoder {
         if (json.has("target")) {
             String target = json.getString("target");
             message.addDecodedField("method", target);
+            message.setMethod(target);
             LOGGER.debug("Invocation target: {}", target);
         }
         if (json.has("arguments")) {
@@ -1017,14 +1101,18 @@ public class BlazorPackDecoder {
             }
         }
         if (json.has("invocationId")) {
-            message.addDecodedField("invocationId", json.get("invocationId"));
+            String invId = json.get("invocationId").toString();
+            message.addDecodedField("invocationId", invId);
+            message.setInvocationId(invId);
         }
     }
 
     /** Parse a completion message (SignalR type 3). */
     private void parseCompletion(JSONObject json, BlazorPackMessage message) {
         if (json.has("invocationId")) {
-            message.addDecodedField("invocationId", json.get("invocationId"));
+            String invId = json.get("invocationId").toString();
+            message.addDecodedField("invocationId", invId);
+            message.setInvocationId(invId);
         }
         if (json.has("result")) {
             message.addDecodedField("result", jsonElementToObject(json.get("result")));

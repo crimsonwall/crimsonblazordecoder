@@ -27,6 +27,8 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.parosproxy.paros.Constant;
 import org.zaproxy.zap.utils.ZapXmlConfiguration;
+import static com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertRisk;
+import static com.crimsonwall.crimsonblazordecoder.regex.RegexEntry.AlertConfidence;
 
 /** Loads and saves regex rules using ZAP's XML configuration facilities. */
 public class RegexStorage {
@@ -48,6 +50,11 @@ public class RegexStorage {
         this.configFile = new File(dir, CONFIG_FILE);
     }
 
+    /** Returns true when the rules file exists. */
+    boolean exists() {
+        return configFile.exists();
+    }
+
     /** Load all saved regex entries from disk. Returns an empty list if none exist. */
     public List<RegexEntry> load() {
         List<RegexEntry> entries = new ArrayList<>();
@@ -63,7 +70,11 @@ public class RegexStorage {
                 String pattern = rule.getString("[@pattern]", "");
                 boolean activeC2S = rule.getBoolean("[@activeC2S]", false);
                 boolean activeS2C = rule.getBoolean("[@activeS2C]", false);
-                entries.add(new RegexEntry(name, pattern, activeC2S, activeS2C));
+                boolean raiseAlert = rule.getBoolean("[@raiseAlert]", false);
+                int alertRisk = rule.getInt("[@alertRisk]", RegexEntry.AlertRisk.MEDIUM);
+                int alertConfidence = rule.getInt("[@alertConfidence]", RegexEntry.AlertConfidence.MEDIUM);
+                entries.add(new RegexEntry(name, pattern, activeC2S, activeS2C,
+                        raiseAlert, alertRisk, alertConfidence));
             }
         } catch (ConfigurationException e) {
             LOGGER.warn("Failed to load regex rules from {}", configFile.getAbsolutePath(), e);
@@ -87,23 +98,31 @@ public class RegexStorage {
 
         // --- Cloud Provider Keys ---
         defaults.add(new RegexEntry("AWS Access Key",
-                "(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}", true, true));
+                "(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}", true, true,
+                true, AlertRisk.HIGH, AlertConfidence.HIGH));
         defaults.add(new RegexEntry("AWS Secret Key",
-                "(?i)aws_secret_access_key\\s*[=:]\\s*[A-Za-z0-9/+=]{40}", true, true));
+                "(?i)aws_secret_access_key\\s*[=:]\\s*[A-Za-z0-9/+=]{40}", true, true,
+                true, AlertRisk.HIGH, AlertConfidence.HIGH));
         defaults.add(new RegexEntry("GCP API Key",
-                "AIza[\\w-]{35}", true, true));
+                "AIza[\\w-]{35}", true, true,
+                true, AlertRisk.HIGH, AlertConfidence.MEDIUM));
         defaults.add(new RegexEntry("Azure Client Secret",
-                "[a-zA-Z0-9_~.-]{3}Q~[a-zA-Z0-9_~.-]{34}", true, true));
+                "[a-zA-Z0-9_~.-]{3}Q~[a-zA-Z0-9_~.-]{34}", true, true,
+                true, AlertRisk.HIGH, AlertConfidence.MEDIUM));
 
         // --- Source Control / CI ---
         defaults.add(new RegexEntry("GitHub PAT",
-                "ghp_[0-9a-zA-Z]{36}", true, true));
+                "ghp_[0-9a-zA-Z]{36}", true, true,
+                true, AlertRisk.HIGH, AlertConfidence.HIGH));
         defaults.add(new RegexEntry("GitHub OAuth",
-                "gho_[0-9a-zA-Z]{36}", true, true));
+                "gho_[0-9a-zA-Z]{36}", true, true,
+                true, AlertRisk.HIGH, AlertConfidence.HIGH));
         defaults.add(new RegexEntry("GitHub Fine-Grained PAT",
-                "github_pat_[0-9a-zA-Z_]{82}", true, true));
+                "github_pat_[0-9a-zA-Z_]{82}", true, true,
+                true, AlertRisk.HIGH, AlertConfidence.HIGH));
         defaults.add(new RegexEntry("GitLab PAT",
-                "glpat-[0-9a-zA-Z\\-]{20}", true, true));
+                "glpat-[0-9a-zA-Z\\-]{20}", true, true,
+                true, AlertRisk.HIGH, AlertConfidence.HIGH));
 
         // --- Messaging / Webhooks ---
         defaults.add(new RegexEntry("Slack Token",
@@ -125,9 +144,11 @@ public class RegexStorage {
 
         // --- Auth / Crypto ---
         defaults.add(new RegexEntry("JWT Token",
-                "ey[a-zA-Z0-9]{17,}\\.ey[a-zA-Z0-9/\\\\_-]{17,}\\.[a-zA-Z0-9/\\\\_-]{10,}", true, true));
+                "ey[a-zA-Z0-9]{17,}\\.ey[a-zA-Z0-9/\\\\_-]{17,}\\.[a-zA-Z0-9/\\\\_-]{10,}", true, true,
+                true, AlertRisk.MEDIUM, AlertConfidence.HIGH));
         defaults.add(new RegexEntry("Private Key",
-                "-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY", true, true));
+                "-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY", true, true,
+                true, AlertRisk.HIGH, AlertConfidence.HIGH));
         defaults.add(new RegexEntry("Generic Secret",
                 "(?i)(?:password|secret|apikey|api_key|token|auth)\\s*[=:]\\s*['\"]?[a-zA-Z0-9_\\-]{16,}['\"]?", true, true));
 
@@ -152,6 +173,9 @@ public class RegexStorage {
                 config.setProperty(key + "[@pattern]", entry.getPattern());
                 config.setProperty(key + "[@activeC2S]", entry.isActiveC2S());
                 config.setProperty(key + "[@activeS2C]", entry.isActiveS2C());
+                config.setProperty(key + "[@raiseAlert]", entry.isRaiseAlert());
+                config.setProperty(key + "[@alertRisk]", entry.getAlertRisk());
+                config.setProperty(key + "[@alertConfidence]", entry.getAlertConfidence());
             }
 
             config.save(configFile);

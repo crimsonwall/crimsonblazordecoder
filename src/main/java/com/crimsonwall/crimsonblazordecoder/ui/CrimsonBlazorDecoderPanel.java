@@ -27,12 +27,19 @@ import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.io.File;
+import java.io.IOException;
+import java.io.OutputStreamWriter;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.text.MessageFormat;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -41,6 +48,7 @@ import javax.swing.Box;
 import javax.swing.BoxLayout;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
+import javax.swing.JComboBox;
 import javax.swing.JLabel;
 import javax.swing.JMenuItem;
 import javax.swing.JOptionPane;
@@ -54,6 +62,7 @@ import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.JTextPane;
 import javax.swing.ListSelectionModel;
+import javax.swing.RowFilter;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.table.AbstractTableModel;
@@ -68,17 +77,22 @@ import org.parosproxy.paros.Constant;
 import org.parosproxy.paros.extension.AbstractPanel;
 import com.crimsonwall.crimsonblazordecoder.ExtensionCrimsonBlazorDecoder;
 import com.crimsonwall.crimsonblazordecoder.decoder.BlazorPackMessage;
-import com.crimsonwall.crimsonblazordecoder.regex.RegexConfig;
+import com.crimsonwall.crimsonblazordecoder.decoder.BlazorPackMessageType;
 import com.crimsonwall.crimsonblazordecoder.regex.RegexEntry;
+import com.crimsonwall.crimsonblazordecoder.export.MessageExporter;
+import com.crimsonwall.crimsonblazordecoder.regex.BoundedCharSequence;
+import com.crimsonwall.crimsonblazordecoder.store.BlazorMessageStore;
 
 /**
  * Main UI panel for displaying decoded Blazor Pack messages.
  *
  * <p>This panel shows a table of all decoded messages on the left, with a detail view on the right
- * showing the pretty-printed JSON representation of the selected message.
+ * showing the pretty-printed JSON representation of the selected message. Includes filter/search
+ * toolbar, notes tab, diff tab, invocation correlation, and bulk export.
  */
 @SuppressWarnings("serial")
-public class CrimsonBlazorDecoderPanel extends AbstractPanel {
+public class CrimsonBlazorDecoderPanel extends AbstractPanel
+        implements BlazorMessageStore.Listener {
 
     private static final long serialVersionUID = 1L;
     private static final String DATE_FORMAT_PATTERN = "HH:mm:ss.SSS";
@@ -107,17 +121,41 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
                         t.setDaemon(true);
                         return t;
                     });
+
+    // Marked rows tracked by model index
     private final Set<Integer> markedRows = new HashSet<>();
     private final Set<Integer> regexMatchedRows = new HashSet<>();
-    private final java.util.Map<Integer, java.util.Set<String>> regexMatchDetails = new java.util.HashMap<>();
+    private final Map<Integer, Set<String>> regexMatchDetails = new java.util.HashMap<>();
+
+    // Correlation: invocationId → model row index (feature 3.2)
+    private final Map<String, Integer> invocationToRow = new java.util.HashMap<>();
+    // Reverse: model row index of Invocation → model row index of Completion
+    private final Map<Integer, Integer> correlatedRows = new java.util.HashMap<>();
+
+    // Diff: channelId → last RENDER_BATCH JSON (feature 3.5)
+    private final Map<Integer, String> lastRenderBatch = new java.util.HashMap<>();
+    private JPanel diffPanel;
+    private JTextPane diffView;
+    private boolean diffTabVisible = false;
+
+    // Notes tab (feature 1.2)
+    private JTextArea notesArea;
+    private JButton saveNotesButton;
+    private boolean notesTabVisible = false;
+
+    // Filter bar (feature 3.1)
+    private JComboBox<String> typeFilterCombo;
+    private JComboBox<String> directionFilterCombo;
+    private JCheckBox markedOnlyCheckbox;
+    private JCheckBox regexHitsCheckbox;
+    private JTextField searchField;
+
     private static final Color COLOR_MARKED = new Color(50, 205, 50); // lime green
     private static final Color COLOR_REGEX_MATCH = Color.YELLOW;
+    private static final Color COLOR_CORRELATED = new Color(173, 216, 230); // light blue
     private static final int MAX_JSON_DISPLAY = 50000; // Max chars for JSON view
     private static final int MAX_HEX_DISPLAY_BYTES = 4096; // Max bytes for hex dump
-    private static final int MAX_MESSAGES = 10000; // Max messages to keep in memory
     private static final int MAX_REGEX_RULES = 100; // Max regex rules allowed
-    private static final int MAX_REGEX_INPUT = 5000; // Max chars of payload to match against
-    private static final int MAX_REGEX_CHAR_ACCESSES = 100_000; // Character access budget per pattern
     private static final DateTimeFormatter DATE_FORMAT =
             DateTimeFormatter.ofPattern(DATE_FORMAT_PATTERN).withZone(ZoneId.systemDefault());
 
@@ -129,11 +167,19 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
     private static final Color COLOR_PUNCT = new Color(171, 178, 191); // light gray
     private static final Color COLOR_BG = new Color(40, 44, 52);
 
+    // Diff highlighting colors
+    private static final Color COLOR_DIFF_ADDED = new Color(40, 80, 40);
+    private static final Color COLOR_DIFF_REMOVED = new Color(80, 30, 30);
+    private static final Color COLOR_DIFF_UNCHANGED = COLOR_BG;
+
     private final SimpleAttributeSet attrKey = new SimpleAttributeSet();
     private final SimpleAttributeSet attrString = new SimpleAttributeSet();
     private final SimpleAttributeSet attrNumber = new SimpleAttributeSet();
     private final SimpleAttributeSet attrBoolNull = new SimpleAttributeSet();
     private final SimpleAttributeSet attrPunct = new SimpleAttributeSet();
+    private final SimpleAttributeSet attrDiffAdded = new SimpleAttributeSet();
+    private final SimpleAttributeSet attrDiffRemoved = new SimpleAttributeSet();
+    private final SimpleAttributeSet attrDiffUnchanged = new SimpleAttributeSet();
 
     /**
      * Constructs the main Blazor Decoder panel.
@@ -173,6 +219,18 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         StyleConstants.setFontFamily(attrPunct, "Monospaced");
         StyleConstants.setFontSize(attrPunct, 12);
         StyleConstants.setForeground(attrPunct, COLOR_PUNCT);
+
+        // Diff attributes
+        initDiffAttr(attrDiffAdded, COLOR_DIFF_ADDED, new Color(152, 195, 127));
+        initDiffAttr(attrDiffRemoved, COLOR_DIFF_REMOVED, new Color(224, 108, 117));
+        initDiffAttr(attrDiffUnchanged, COLOR_DIFF_UNCHANGED, COLOR_PUNCT);
+    }
+
+    private static void initDiffAttr(SimpleAttributeSet attr, Color bg, Color fg) {
+        StyleConstants.setFontFamily(attr, "Monospaced");
+        StyleConstants.setFontSize(attr, 12);
+        StyleConstants.setBackground(attr, bg);
+        StyleConstants.setForeground(attr, fg);
     }
 
     private void initialize() {
@@ -188,9 +246,13 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         splitPane.setDividerLocation(400);
         splitPane.setResizeWeight(0.4);
 
-        // Left side - message list
+        // Left side - filter bar + message list
+        JPanel leftPanel = new JPanel(new BorderLayout());
+        leftPanel.add(createFilterBar(), BorderLayout.NORTH);
+
         JPanel listPanel = createMessageListPanel();
-        splitPane.setLeftComponent(listPanel);
+        leftPanel.add(listPanel, BorderLayout.CENTER);
+        splitPane.setLeftComponent(leftPanel);
 
         // Right side - JSON detail view
         JPanel detailPanel = createDetailPanel();
@@ -202,6 +264,8 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         JPanel statusBar = createStatusBar();
         add(statusBar, BorderLayout.SOUTH);
     }
+
+    // ==================== Toolbar ====================
 
     private JPanel createToolbar() {
         JPanel toolbar = new JPanel(new BorderLayout());
@@ -227,12 +291,158 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         return toolbar;
     }
 
+    // ==================== Filter Bar (Feature 3.1) ====================
+
+    private JPanel createFilterBar() {
+        JPanel bar = new JPanel();
+        bar.setLayout(new BoxLayout(bar, BoxLayout.X_AXIS));
+        bar.setBorder(BorderFactory.createEmptyBorder(2, 5, 2, 5));
+
+        // Type filter
+        bar.add(new JLabel(Constant.messages.getString("crimsonblazordecoder.filter.type")));
+        typeFilterCombo = new JComboBox<>();
+        typeFilterCombo.addItem(Constant.messages.getString("crimsonblazordecoder.filter.all"));
+        for (BlazorPackMessageType type : BlazorPackMessageType.values()) {
+            typeFilterCombo.addItem(type.name());
+        }
+        typeFilterCombo.addActionListener(e -> applyFilter());
+        bar.add(typeFilterCombo);
+
+        bar.add(Box.createHorizontalStrut(8));
+
+        // Direction filter
+        bar.add(new JLabel(Constant.messages.getString("crimsonblazordecoder.filter.direction")));
+        directionFilterCombo = new JComboBox<>();
+        directionFilterCombo.addItem(Constant.messages.getString("crimsonblazordecoder.filter.all"));
+        directionFilterCombo.addItem(Constant.messages.getString("crimsonblazordecoder.table.direction.c2s"));
+        directionFilterCombo.addItem(Constant.messages.getString("crimsonblazordecoder.table.direction.s2c"));
+        directionFilterCombo.addActionListener(e -> applyFilter());
+        bar.add(directionFilterCombo);
+
+        bar.add(Box.createHorizontalStrut(8));
+
+        // Marked only
+        markedOnlyCheckbox = new JCheckBox(Constant.messages.getString("crimsonblazordecoder.filter.marked"));
+        markedOnlyCheckbox.addActionListener(e -> applyFilter());
+        bar.add(markedOnlyCheckbox);
+
+        bar.add(Box.createHorizontalStrut(4));
+
+        // Regex hits only
+        regexHitsCheckbox = new JCheckBox(Constant.messages.getString("crimsonblazordecoder.filter.regex"));
+        regexHitsCheckbox.addActionListener(e -> applyFilter());
+        bar.add(regexHitsCheckbox);
+
+        bar.add(Box.createHorizontalStrut(8));
+
+        // Text search
+        bar.add(new JLabel(Constant.messages.getString("crimsonblazordecoder.filter.search")));
+        searchField = new JTextField(15);
+        searchField.setToolTipText(Constant.messages.getString("crimsonblazordecoder.filter.search.tooltip"));
+        searchField.addActionListener(e -> applyFilter());
+        bar.add(searchField);
+
+        return bar;
+    }
+
+    private void applyFilter() {
+        if (messageTable == null || tableModel == null) {
+            return;
+        }
+
+        javax.swing.table.TableRowSorter<MessageTableModel> sorter =
+                (javax.swing.table.TableRowSorter<MessageTableModel>) messageTable.getRowSorter();
+
+        if (sorter == null) {
+            return;
+        }
+
+        String selectedType = (String) typeFilterCombo.getSelectedItem();
+        String selectedDir = (String) directionFilterCombo.getSelectedItem();
+        boolean markedOnly = markedOnlyCheckbox.isSelected();
+        boolean regexOnly = regexHitsCheckbox.isSelected();
+        String searchText = searchField.getText().trim().toLowerCase();
+
+        boolean noFilter =
+                (selectedType == null || selectedType.equals(
+                        Constant.messages.getString("crimsonblazordecoder.filter.all")))
+                && (selectedDir == null || selectedDir.equals(
+                        Constant.messages.getString("crimsonblazordecoder.filter.all")))
+                && !markedOnly
+                && !regexOnly
+                && searchText.isEmpty();
+
+        if (noFilter) {
+            sorter.setRowFilter(null);
+        } else {
+            final String fType = selectedType;
+            final String fDir = selectedDir;
+            final boolean fMarked = markedOnly;
+            final boolean fRegex = regexOnly;
+            final String fSearch = searchText;
+
+            sorter.setRowFilter(new RowFilter<MessageTableModel, Integer>() {
+                @Override
+                public boolean include(
+                        javax.swing.RowFilter.Entry<? extends MessageTableModel, ? extends Integer> entry) {
+                    int modelRow = entry.getIdentifier();
+                    BlazorPackMessage msg = tableModel.getMessageAt(modelRow);
+                    if (msg == null) return false;
+
+                    // Type filter
+                    if (fType != null
+                            && !fType.equals(
+                                    Constant.messages.getString("crimsonblazordecoder.filter.all"))) {
+                        if (!msg.getMessageType().name().equals(fType)) {
+                            return false;
+                        }
+                    }
+
+                    // Direction filter
+                    String c2s = Constant.messages.getString("crimsonblazordecoder.table.direction.c2s");
+                    String s2c = Constant.messages.getString("crimsonblazordecoder.table.direction.s2c");
+                    if (fDir != null && fDir.equals(c2s) && !msg.isOutgoing()) {
+                        return false;
+                    }
+                    if (fDir != null && fDir.equals(s2c) && msg.isOutgoing()) {
+                        return false;
+                    }
+
+                    // Marked only
+                    if (fMarked && !msg.isMarked()) {
+                        return false;
+                    }
+
+                    // Regex hits only
+                    if (fRegex && !regexMatchedRows.contains(modelRow)) {
+                        return false;
+                    }
+
+                    // Text search
+                    if (!fSearch.isEmpty()) {
+                        String method = msg.getMethod();
+                        String summary = tableModel.getSummary(msg);
+                        String json = msg.toDecodedJson();
+                        String haystack = ((method != null ? method : "") + " "
+                                + (summary != null ? summary : "") + " "
+                                + (json != null ? json : "")).toLowerCase();
+                        if (!haystack.contains(fSearch)) {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+            });
+        }
+
+        updateStatus();
+    }
+
+    // ==================== Message List ====================
+
     private JPanel createMessageListPanel() {
         JPanel panel = new JPanel(new BorderLayout());
-
-        JLabel label = new JLabel(Constant.messages.getString("crimsonblazordecoder.list.label"));
-        label.setBorder(javax.swing.BorderFactory.createEmptyBorder(5, 5, 5, 5));
-        panel.add(label, BorderLayout.NORTH);
 
         tableModel = new MessageTableModel();
         messageTable =
@@ -244,9 +454,13 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
                         int row = rowAtPoint(event.getPoint());
                         if (row < 0) return null;
                         int modelRow = convertRowIndexToModel(row);
-                        java.util.Set<String> matches = regexMatchDetails.get(modelRow);
+                        Set<String> matches = regexMatchDetails.get(modelRow);
                         if (matches == null || matches.isEmpty()) return null;
-                        return "Regex match: " + String.join(", ", matches);
+                        String tooltip = String.join(", ", matches);
+                        // Escape HTML entities for Swing tooltips
+                        return tooltip.replace("&", "&amp;")
+                                .replace("<", "&lt;")
+                                .replace(">", "&gt;");
                     }
                 };
         messageTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
@@ -283,8 +497,6 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
 
     private void addTablePopupMenu() {
         JPopupMenu popup = new JPopupMenu();
-        JMenuItem markItem = new JMenuItem(Constant.messages.getString("crimsonblazordecoder.popup.mark"));
-        popup.add(markItem);
 
         messageTable.addMouseListener(
                 new MouseAdapter() {
@@ -306,15 +518,22 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
                         // Select the row under the cursor
                         messageTable.setRowSelectionInterval(row, row);
                         int modelRow = messageTable.convertRowIndexToModel(row);
-                        boolean isMarked = markedRows.contains(modelRow);
+                        BlazorPackMessage msg = tableModel.getMessageAt(modelRow);
+                        boolean isMarked = msg != null && msg.isMarked();
 
                         popup.removeAll();
+
+                        // Mark/Unmark
                         if (isMarked) {
                             JMenuItem unmarkItem = new JMenuItem(
                                     Constant.messages.getString("crimsonblazordecoder.popup.unmark"));
                             unmarkItem.addActionListener(
                                     ev -> {
+                                        msg.setMarked(false);
                                         markedRows.remove(modelRow);
+                                        if (msg.getDbId() >= 0 && extension.getTableBlazorMessage() != null) {
+                                            extension.getTableBlazorMessage().updateMark(msg.getDbId(), false);
+                                        }
                                         tableModel.fireTableRowsUpdated(row, row);
                                     });
                             popup.add(unmarkItem);
@@ -323,15 +542,40 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
                                     Constant.messages.getString("crimsonblazordecoder.popup.mark"));
                             mark.addActionListener(
                                     ev -> {
-                                        markedRows.add(modelRow);
-                                        tableModel.fireTableRowsUpdated(row, row);
+                                        if (msg != null) {
+                                            msg.setMarked(true);
+                                            markedRows.add(modelRow);
+                                            if (msg.getDbId() >= 0 && extension.getTableBlazorMessage() != null) {
+                                                extension.getTableBlazorMessage().updateMark(msg.getDbId(), true);
+                                            }
+                                            tableModel.fireTableRowsUpdated(row, row);
+                                        }
                                     });
                             popup.add(mark);
                         }
+
+                        // Go to correlated message (feature 3.2)
+                        if (correlatedRows.containsKey(modelRow)) {
+                            int correlatedModelRow = correlatedRows.get(modelRow);
+                            int correlatedViewRow = messageTable.convertRowIndexToView(correlatedModelRow);
+                            if (correlatedViewRow >= 0) {
+                                JMenuItem gotoItem = new JMenuItem(
+                                        Constant.messages.getString("crimsonblazordecoder.popup.gotocorrelated"));
+                                gotoItem.addActionListener(ev -> {
+                                    messageTable.setRowSelectionInterval(correlatedViewRow, correlatedViewRow);
+                                    messageTable.scrollRectToVisible(
+                                            messageTable.getCellRect(correlatedViewRow, 0, true));
+                                });
+                                popup.add(gotoItem);
+                            }
+                        }
+
                         popup.show(e.getComponent(), e.getX(), e.getY());
                     }
                 });
     }
+
+    // ==================== Detail Panel ====================
 
     private JPanel createDetailPanel() {
         JPanel panel = new JPanel(new BorderLayout());
@@ -396,6 +640,12 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         tabbedPane.addTab(Constant.messages.getString("crimsonblazordecoder.tab.raw"), rawScroll);
         tabbedPane.setToolTipTextAt(1, Constant.messages.getString("crimsonblazordecoder.tab.raw.tooltip"));
 
+        // Notes tab (feature 1.2) — built but not added until a message is selected
+        createNotesPanel();
+
+        // Diff tab (feature 3.5) — built but not added until a RENDER_BATCH is selected
+        createDiffPanel();
+
         addCopyPopup(jsonView);
         addCopyPopup(rawView);
 
@@ -410,6 +660,14 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
 
         // Editable text area with matching dark theme
         modifyView = new JTextArea();
+        // A new message must not replace the text while the user edits it.
+        modifyView.addFocusListener(
+                new java.awt.event.FocusAdapter() {
+                    @Override
+                    public void focusGained(java.awt.event.FocusEvent event) {
+                        autoSelect = false;
+                    }
+                });
         modifyView.setFont(new Font("Monospaced", Font.PLAIN, 12));
         modifyView.setBackground(COLOR_BG);
         modifyView.setForeground(new Color(171, 178, 191));
@@ -443,6 +701,139 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         return panel;
     }
 
+    // ==================== Notes Tab (Feature 1.2) ====================
+
+    private void createNotesPanel() {
+        notesArea = new JTextArea(8, 40);
+        notesArea.setFont(new Font("Monospaced", Font.PLAIN, 12));
+        notesArea.setLineWrap(true);
+        notesArea.setWrapStyleWord(true);
+        JScrollPane notesScroll = new JScrollPane(notesArea);
+
+        JPanel notesPanel = new JPanel(new BorderLayout(4, 4));
+        notesPanel.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
+        notesPanel.add(notesScroll, BorderLayout.CENTER);
+
+        JPanel notesButtonBar = new JPanel(new BorderLayout());
+        saveNotesButton = new JButton(
+                Constant.messages.getString("crimsonblazordecoder.notes.button.save"));
+        saveNotesButton.setToolTipText(
+                Constant.messages.getString("crimsonblazordecoder.notes.button.save.tooltip"));
+        saveNotesButton.addActionListener(e -> saveNotes());
+        notesButtonBar.add(saveNotesButton, BorderLayout.EAST);
+        notesPanel.add(notesButtonBar, BorderLayout.SOUTH);
+    }
+
+    private void saveNotes() {
+        if (currentMessage == null) return;
+        String notes = notesArea.getText();
+        currentMessage.setNotes(notes);
+        if (currentMessage.getDbId() >= 0 && extension.getTableBlazorMessage() != null) {
+            extension.getTableBlazorMessage().updateNotes(currentMessage.getDbId(), notes);
+        }
+    }
+
+    private void showNotesTab() {
+        if (!notesTabVisible) {
+            detailTabbedPane.addTab(
+                    Constant.messages.getString("crimsonblazordecoder.tab.notes"),
+                    null,
+                    notesArea.getParent() != null
+                            ? (JPanel) ((JScrollPane) notesArea.getParent().getParent()).getParent()
+                            : new JPanel(),
+                    Constant.messages.getString("crimsonblazordecoder.tab.notes.tooltip"));
+            notesTabVisible = true;
+        }
+    }
+
+    // ==================== Diff Tab (Feature 3.5) ====================
+
+    private void createDiffPanel() {
+        diffView = new JTextPane();
+        diffView.setEditable(false);
+        diffView.setBackground(COLOR_BG);
+        diffView.setCaretColor(Color.WHITE);
+        JScrollPane diffScroll = new JScrollPane(diffView);
+        diffPanel = new JPanel(new BorderLayout());
+        diffPanel.add(diffScroll, BorderLayout.CENTER);
+    }
+
+    private void showDiffTab(BlazorPackMessage message) {
+        int channelId = message.getMessageId();
+        String currentJson = message.toPrettyJson();
+        String previousJson = lastRenderBatch.get(channelId);
+
+        // Store current for next time
+        lastRenderBatch.put(channelId, currentJson);
+
+        if (previousJson == null) {
+            // No previous batch to diff against
+            if (diffTabVisible) {
+                detailTabbedPane.remove(diffPanel);
+                diffTabVisible = false;
+            }
+            return;
+        }
+
+        // Compute diff
+        List<TextDiffUtil.DiffLine> diffLines = TextDiffUtil.diff(previousJson, currentJson);
+        renderDiff(diffLines);
+
+        if (!diffTabVisible) {
+            int insertAt = detailTabbedPane.indexOfComponent(rawView.getParent()) + 1;
+            detailTabbedPane.insertTab(
+                    Constant.messages.getString("crimsonblazordecoder.tab.diff"),
+                    null,
+                    diffPanel,
+                    Constant.messages.getString("crimsonblazordecoder.tab.diff.tooltip"),
+                    insertAt);
+            diffTabVisible = true;
+        }
+    }
+
+    private void renderDiff(List<TextDiffUtil.DiffLine> diffLines) {
+        StyledDocument doc = diffView.getStyledDocument();
+        try {
+            doc.remove(0, doc.getLength());
+        } catch (Exception e) {
+            return;
+        }
+
+        // Summary header
+        String summary = TextDiffUtil.getSummary(diffLines);
+        try {
+            SimpleAttributeSet headerAttr = new SimpleAttributeSet();
+            StyleConstants.setFontFamily(headerAttr, "Monospaced");
+            StyleConstants.setFontSize(headerAttr, 11);
+            StyleConstants.setForeground(headerAttr, COLOR_PUNCT);
+            doc.insertString(doc.getLength(), summary + "\n\n", headerAttr);
+        } catch (Exception e) {
+            // ignore
+        }
+
+        for (TextDiffUtil.DiffLine line : diffLines) {
+            SimpleAttributeSet attr;
+            String prefix;
+            switch (line.getType()) {
+                case ADDED:
+                    attr = attrDiffAdded;
+                    prefix = "+ ";
+                    break;
+                case REMOVED:
+                    attr = attrDiffRemoved;
+                    prefix = "- ";
+                    break;
+                default:
+                    attr = attrDiffUnchanged;
+                    prefix = "  ";
+                    break;
+            }
+            appendText(doc, prefix + line.getContent() + "\n", attr);
+        }
+    }
+
+    // ==================== Status Bar ====================
+
     private JPanel createStatusBar() {
         JPanel panel = new JPanel(new BorderLayout());
         statusLabel = new JLabel(Constant.messages.getString("crimsonblazordecoder.status.ready"));
@@ -451,33 +842,144 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         return panel;
     }
 
-    /** Add a decoded message to the panel. */
-    public void addMessage(BlazorPackMessage message) {
+    // ==================== Message Management ====================
+
+    @Override
+    public void messageAdded(BlazorPackMessage message, Set<String> matches) {
         SwingUtilities.invokeLater(
                 () -> {
-                    if (tableModel.getRowCount() >= MAX_MESSAGES) {
-                        tableModel.removeOldest();
-                    }
-                    tableModel.addMessage(message);
-
-                    // Check regex matches for the newly added row
-                    int modelRow = tableModel.getRowCount() - 1;
-                    java.util.Set<String> matches = findRegexMatches(message);
-                    if (!matches.isEmpty()) {
-                        regexMatchedRows.add(modelRow);
-                        regexMatchDetails.put(modelRow, matches);
-                    }
-
+                    appendRow(message, matches);
                     updateStatus();
 
                     if (autoSelect) {
                         int lastRow = messageTable.getRowCount() - 1;
-                        messageTable.setRowSelectionInterval(lastRow, lastRow);
-                        messageTable.scrollRectToVisible(
-                                messageTable.getCellRect(lastRow, 0, true));
+                        if (lastRow >= 0) {
+                            messageTable.setRowSelectionInterval(lastRow, lastRow);
+                            messageTable.scrollRectToVisible(
+                                    messageTable.getCellRect(lastRow, 0, true));
+                        }
                     }
                 });
     }
+
+    @Override
+    public void messagesRemoved(List<BlazorPackMessage> removed) {
+        Set<BlazorPackMessage> gone = new HashSet<>(removed);
+        SwingUtilities.invokeLater(
+                () -> {
+                    int count = 0;
+                    while (count < tableModel.getRowCount()
+                            && gone.contains(tableModel.getMessageAt(count))) {
+                        count++;
+                    }
+                    tableModel.removeFirst(count);
+                    updateStatus();
+                });
+    }
+
+    @Override
+    public void messagesReplaced(
+            List<BlazorPackMessage> messages, List<Set<String>> matches) {
+        SwingUtilities.invokeLater(
+                () -> {
+                    resetRows();
+                    for (int i = 0; i < messages.size(); i++) {
+                        appendRow(messages.get(i), matches.get(i));
+                    }
+                    updateStatus();
+                });
+    }
+
+    @Override
+    public void messagesCleared() {
+        SwingUtilities.invokeLater(this::resetRows);
+    }
+
+    /** Adds one row and updates the row state. Call on the UI thread. */
+    private void appendRow(BlazorPackMessage message, Set<String> matches) {
+        if (tableModel.getRowCount() >= BlazorMessageStore.MAX_MESSAGES) {
+            tableModel.removeOldest();
+        }
+        tableModel.addMessage(message);
+
+        int modelRow = tableModel.getRowCount() - 1;
+
+        // Restore the mark of a saved message.
+        if (message.isMarked()) {
+            markedRows.add(modelRow);
+        }
+
+        if (!matches.isEmpty()) {
+            regexMatchedRows.add(modelRow);
+            regexMatchDetails.put(modelRow, matches);
+        }
+
+        // Correlation (feature 3.2)
+        String invId = message.getInvocationId();
+        if (invId != null) {
+            if (message.getMessageType() == BlazorPackMessageType.JS_INTEROP
+                    || message.getMessageType() == BlazorPackMessageType.ON_RENDER_COMPLETED) {
+                // This is an Invocation. Keep it for the later Completion.
+                invocationToRow.put(invId, modelRow);
+            } else if (message.getMessageType() == BlazorPackMessageType.COMPLETION) {
+                // This is a Completion. Connect it with the Invocation.
+                Integer invRow = invocationToRow.get(invId);
+                if (invRow != null) {
+                    correlatedRows.put(invRow, modelRow);
+                    correlatedRows.put(modelRow, invRow);
+                    tableModel.fireTableRowsUpdated(invRow, invRow);
+                }
+            }
+        }
+    }
+
+    /** Removes all rows and all row state. Call on the UI thread. */
+    private void resetRows() {
+        // Clear the row state first. The table event then reads empty sets.
+        markedRows.clear();
+        regexMatchedRows.clear();
+        regexMatchDetails.clear();
+        invocationToRow.clear();
+        correlatedRows.clear();
+        lastRenderBatch.clear();
+        tableModel.clear();
+        autoSelect = true;
+        currentMessage = null;
+        updateStatus();
+        jsonView.setText("");
+        rawView.setText("");
+        updateModifyView(null);
+    }
+
+    /**
+     * Returns the messages that the table shows after the filters, in view order.
+     *
+     * <p>The method reads the table on the UI thread. Any thread can call it.
+     */
+    public List<BlazorPackMessage> getVisibleMessages() {
+        List<BlazorPackMessage> visible = new ArrayList<>();
+        Runnable read =
+                () -> {
+                    for (int i = 0; i < messageTable.getRowCount(); i++) {
+                        visible.add(
+                                tableModel.getMessageAt(messageTable.convertRowIndexToModel(i)));
+                    }
+                };
+        if (SwingUtilities.isEventDispatchThread()) {
+            read.run();
+        } else {
+            try {
+                SwingUtilities.invokeAndWait(read);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                throw new IllegalStateException(e.getCause());
+            }
+        }
+        return visible;
+    }
+
+    // ==================== Detail View Update ====================
 
     /** Update the detail view based on selected message. */
     private void updateDetailView() {
@@ -512,6 +1014,19 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         rawView.setCaretPosition(0);
 
         updateModifyView(currentMessage);
+
+        // Update notes
+        notesArea.setText(currentMessage.getNotes() != null ? currentMessage.getNotes() : "");
+
+        // Diff tab for RENDER_BATCH (feature 3.5)
+        if (currentMessage.getMessageType() == BlazorPackMessageType.RENDER_BATCH) {
+            showDiffTab(currentMessage);
+        } else {
+            if (diffTabVisible) {
+                detailTabbedPane.remove(diffPanel);
+                diffTabVisible = false;
+            }
+        }
     }
 
     /** Show or hide the Modify tab and populate it based on the currently selected message. */
@@ -633,12 +1148,10 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         return out.toString();
     }
 
+    // ==================== JSON Highlighting ====================
+
     /**
      * Render JSON with syntax highlighting into the jsonView JTextPane.
-     *
-     * <p>Applies color to keys (red), string values (green), numbers (orange), booleans/null
-     * (purple), and punctuation (gray). Batches consecutive same-type characters into a single
-     * insertString call to avoid O(n^2) document updates.
      */
     private void highlightJson(String json) {
         StyledDocument doc = jsonView.getStyledDocument();
@@ -654,7 +1167,6 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
 
         int i = 0;
         int len = json.length();
-        // Segment batch buffer: accumulate text of the same style, then flush
         StringBuilder segment = new StringBuilder(256);
         SimpleAttributeSet currentAttr = null;
 
@@ -831,7 +1343,9 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         }
     }
 
-    /** Attribute set for regex match background highlight (yellow, preserves existing foreground). */
+    // ==================== Regex Highlighting ====================
+
+    /** Attribute set for regex match background highlight. */
     private static final SimpleAttributeSet attrRegexHighlight = new SimpleAttributeSet();
 
     static {
@@ -840,15 +1354,10 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
 
     /**
      * Apply yellow background highlighting to regex matches in the displayed JSON.
-     *
-     * <p>Only matches within the structured {@code "data"} section are highlighted — metadata fields
-     * ({@code timestamp}, {@code messageId}, {@code rawPayload}, etc.) are excluded to avoid false
-     * positives (e.g., credit card regex matching epoch timestamps).
      */
     private void highlightRegexMatches(String displayedJson) {
         if (currentMessage == null) return;
 
-        // Find the "data": { ... } section in the displayed JSON
         int dataKeyIdx = displayedJson.indexOf("\"data\":");
         if (dataKeyIdx < 0) return;
         int sectionStart = displayedJson.indexOf('{', dataKeyIdx);
@@ -870,7 +1379,8 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
             if (p == null) continue;
 
             try {
-                CharSequence bounded = new BoundedCharSequence(dataSection, MAX_REGEX_CHAR_ACCESSES);
+                CharSequence bounded = new BoundedCharSequence(
+                        dataSection, BoundedCharSequence.limitFor(dataSection.length()));
                 Matcher m = p.matcher(bounded);
                 while (m.find()) {
                     int start = sectionStart + m.start();
@@ -916,6 +1426,8 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         return -1;
     }
 
+    // ==================== Hex Dump ====================
+
     // Hex dump attribute sets
     private final SimpleAttributeSet attrOffset = new SimpleAttributeSet();
     private final SimpleAttributeSet attrHex = new SimpleAttributeSet();
@@ -955,7 +1467,6 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
             return;
         }
 
-        // Get the raw bytes from the stored field on the message
         int selectedRow = messageTable.getSelectedRow();
         if (selectedRow < 0) return;
         int modelRow = messageTable.convertRowIndexToModel(selectedRow);
@@ -973,13 +1484,9 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         int displayBytes = Math.min(bytes.length, MAX_HEX_DISPLAY_BYTES);
         int totalRows = (displayBytes + bytesPerRow - 1) / bytesPerRow;
 
-        // Batch all rows into a single plain-text string first, then apply colour per-section
-        // to minimise expensive insertString calls. We use 2 insertString calls per row
-        // (offset+hex as one block, ASCII as another) instead of 3.
         for (int row = 0; row < totalRows; row++) {
             int rowOffset = row * bytesPerRow;
 
-            // Offset + hex columns combined
             StringBuilder leftBuf = new StringBuilder(70);
             leftBuf.append(String.format("%08x  ", rowOffset));
             for (int col = 0; col < bytesPerRow; col++) {
@@ -997,7 +1504,6 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
             leftBuf.append(' ').append('|');
             appendText(doc, leftBuf.toString(), attrHex);
 
-            // ASCII column + newline
             StringBuilder asciiBuf = new StringBuilder(18);
             for (int col = 0; col < bytesPerRow; col++) {
                 int idx = rowOffset + col;
@@ -1012,7 +1518,6 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
             appendText(doc, asciiBuf.toString(), attrAscii);
         }
 
-        // Footer
         if (displayBytes < bytes.length) {
             appendText(doc, String.format(
                     "%n%d of %d bytes shown (truncated)%n", displayBytes, bytes.length), attrOffset);
@@ -1021,100 +1526,24 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         }
     }
 
+    // ==================== Status ====================
+
     /** Update the status label. */
     private void updateStatus() {
-        statusLabel.setText(
-                Constant.messages.getString(
-                        "crimsonblazordecoder.status.messages", tableModel.getRowCount()));
-    }
-
-    /**
-     * Check if a decoded message matches any active regex rule.
-     *
-     * <p>Safeguards against catastrophic backtracking:
-     * <ul>
-     *   <li>Input is truncated to {@link #MAX_REGEX_INPUT} characters</li>
-     *   <li>Each pattern match is wrapped in a {@link BoundedCharSequence} that throws
-     *       after {@link #MAX_REGEX_CHAR_ACCESSES} character reads</li>
-     *   <li>Any exception from a single pattern is caught and skipped</li>
-     * </ul>
-     *
-     * @return the set of matching rule names, or an empty set if none matched
-     */
-    private java.util.Set<String> findRegexMatches(BlazorPackMessage message) {
-        java.util.Set<String> matched = new java.util.LinkedHashSet<>();
-        String json = message.toDecodedJson();
-        if (json == null || json.isEmpty()) {
-            return matched;
-        }
-
-        // Truncate input to bound overall match cost
-        if (json.length() > MAX_REGEX_INPUT) {
-            json = json.substring(0, MAX_REGEX_INPUT);
-        }
-
-        boolean outgoing = message.isOutgoing();
-        List<RegexEntry> entries = outgoing
-            ? extension.getRegexConfig().getActiveC2SEntries()
-            : extension.getRegexConfig().getActiveS2CEntries();
-
-        for (RegexEntry entry : entries) {
-            Pattern p = entry.getCompiledPattern();
-            if (p == null) {
-                continue;
-            }
-            try {
-                CharSequence bounded =
-                        new BoundedCharSequence(json, MAX_REGEX_CHAR_ACCESSES);
-                if (p.matcher(bounded).find()) {
-                    matched.add(entry.getName());
-                }
-            } catch (IllegalStateException e) {
-                // Character access budget exceeded — pattern is too expensive, skip
-            } catch (Exception e) {
-                // Other regex errors (StackOverflowError, etc.) — skip
-            }
-        }
-        return matched;
-    }
-
-    /**
-     * A CharSequence wrapper that throws {@link IllegalStateException} after a configured number
-     * of {@link #charAt} accesses. This prevents catastrophic backtracking in regex engines from
-     * freezing the UI — once the budget is exhausted the match fails fast.
-     */
-    private static class BoundedCharSequence implements CharSequence {
-        private final String delegate;
-        private final java.util.concurrent.atomic.AtomicInteger remaining;
-
-        BoundedCharSequence(String delegate, int accessLimit) {
-            this.delegate = delegate;
-            this.remaining = new java.util.concurrent.atomic.AtomicInteger(accessLimit);
-        }
-
-        private BoundedCharSequence(String delegate, java.util.concurrent.atomic.AtomicInteger accessBudget) {
-            this.delegate = delegate;
-            this.remaining = accessBudget;
-        }
-
-        @Override
-        public int length() {
-            return delegate.length();
-        }
-
-        @Override
-        public char charAt(int index) {
-            if (remaining.decrementAndGet() < 0) {
-                throw new IllegalStateException("Regex character access limit exceeded");
-            }
-            return delegate.charAt(index);
-        }
-
-        @Override
-        public CharSequence subSequence(int start, int end) {
-            return new BoundedCharSequence(delegate.substring(start, end), remaining);
+        int total = tableModel.getRowCount();
+        int visible = messageTable.getRowCount();
+        if (total == visible) {
+            statusLabel.setText(
+                    Constant.messages.getString(
+                            "crimsonblazordecoder.status.messages", total));
+        } else {
+            statusLabel.setText(
+                    Constant.messages.getString(
+                            "crimsonblazordecoder.status.filtered", visible, total));
         }
     }
+
+    // ==================== Table Model ====================
 
     /** Table model for Blazor Pack messages. */
     @SuppressWarnings("serial")
@@ -1122,13 +1551,14 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
 
         private static final long serialVersionUID = 1L;
 
-        private java.util.List<BlazorPackMessage> messages = new java.util.ArrayList<>();
+        private List<BlazorPackMessage> messages = new ArrayList<>();
 
         private final String[] columnNames = {
             Constant.messages.getString("crimsonblazordecoder.table.time"),
             Constant.messages.getString("crimsonblazordecoder.table.type"),
             Constant.messages.getString("crimsonblazordecoder.table.direction"),
-            Constant.messages.getString("crimsonblazordecoder.table.summary")
+            Constant.messages.getString("crimsonblazordecoder.table.summary"),
+            Constant.messages.getString("crimsonblazordecoder.table.correlation")
         };
 
         @Override
@@ -1161,39 +1591,21 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
                             : Constant.messages.getString("crimsonblazordecoder.table.direction.s2c");
                 case 3: // Summary
                     return getSummary(message);
+                case 4: // Correlation
+                    if (correlatedRows.containsKey(rowIndex)) {
+                        int corrRow = correlatedRows.get(rowIndex);
+                        String arrow = message.getMessageType() == BlazorPackMessageType.COMPLETION
+                                ? "←" : "→";
+                        return arrow + " #" + (corrRow + 1);
+                    }
+                    return "";
                 default:
                     return "";
             }
         }
 
-        private String getSummary(BlazorPackMessage message) {
-            if (message.getDecodedData().containsKey("method")) {
-                return "Method: " + message.getDecodedData().get("method");
-            }
-            switch (message.getMessageType()) {
-                case PROTOCOL_HANDSHAKE:
-                    return "Handshake";
-                case RENDER_BATCH:
-                    return "Render Batch";
-                case CIRCUIT_START:
-                    return "Start Circuit";
-                case CIRCUIT_CLOSE:
-                    return "Circuit Close";
-                case JS_INTEROP:
-                    return "JS Interop";
-                case ERROR:
-                    return "Error";
-                default:
-                    break;
-            }
-            if (message.getRawPayload() != null) {
-                String payload = message.getRawPayload();
-                if (payload.length() > 50) {
-                    return payload.substring(0, 50) + "...";
-                }
-                return payload;
-            }
-            return "Unknown";
+        String getSummary(BlazorPackMessage message) {
+            return MessageExporter.summaryOf(message);
         }
 
         public void addMessage(BlazorPackMessage message) {
@@ -1206,7 +1618,15 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
                 return;
             }
             // Remove 10% (at least 1) to amortise the O(n) index shifting cost
-            int removeCount = Math.max(1, MAX_MESSAGES / 10);
+            removeFirst(Math.max(1, BlazorMessageStore.MAX_MESSAGES / 10));
+        }
+
+        /** Removes rows from the start and moves the row state with them. */
+        public void removeFirst(int count) {
+            int removeCount = count;
+            if (removeCount <= 0 || messages.isEmpty()) {
+                return;
+            }
             if (removeCount > messages.size()) {
                 removeCount = messages.size();
             }
@@ -1230,13 +1650,31 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
             regexMatchedRows.clear();
             regexMatchedRows.addAll(shiftedRegex);
 
-            java.util.Map<Integer, java.util.Set<String>> shiftedDetails = new java.util.HashMap<>();
-            for (java.util.Map.Entry<Integer, java.util.Set<String>> e : regexMatchDetails.entrySet()) {
+            Map<Integer, Set<String>> shiftedDetails = new java.util.HashMap<>();
+            for (Map.Entry<Integer, Set<String>> e : regexMatchDetails.entrySet()) {
                 int newKey = e.getKey() - removeCount;
                 if (newKey >= 0) shiftedDetails.put(newKey, e.getValue());
             }
             regexMatchDetails.clear();
             regexMatchDetails.putAll(shiftedDetails);
+
+            // Shift correlation maps
+            Map<String, Integer> shiftedInvocations = new java.util.HashMap<>();
+            for (Map.Entry<String, Integer> e : invocationToRow.entrySet()) {
+                int newIdx = e.getValue() - removeCount;
+                if (newIdx >= 0) shiftedInvocations.put(e.getKey(), newIdx);
+            }
+            invocationToRow.clear();
+            invocationToRow.putAll(shiftedInvocations);
+
+            Map<Integer, Integer> shiftedCorrelated = new java.util.HashMap<>();
+            for (Map.Entry<Integer, Integer> e : correlatedRows.entrySet()) {
+                int newKey = e.getKey() - removeCount;
+                int newVal = e.getValue() - removeCount;
+                if (newKey >= 0 && newVal >= 0) shiftedCorrelated.put(newKey, newVal);
+            }
+            correlatedRows.clear();
+            correlatedRows.putAll(shiftedCorrelated);
 
             fireTableRowsDeleted(0, removeCount - 1);
         }
@@ -1251,10 +1689,18 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         }
     }
 
+    // ==================== Cell Renderer ====================
+
     /** Custom cell renderer for the message table. */
     private class MessageTableCellRenderer extends DefaultTableCellRenderer {
 
         private static final long serialVersionUID = 1L;
+
+        {
+            // Cell text comes from traffic. Swing must not read it as HTML.
+            putClientProperty("html.disable", Boolean.TRUE);
+        }
+
         private final Color COLOR_RENDER_BATCH = new Color(200, 230, 255);
         private final Color COLOR_JS_INTEROP = new Color(200, 255, 200);
         private final Color COLOR_ERROR_BG = new Color(255, 200, 200);
@@ -1308,6 +1754,8 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         }
     }
 
+    // ==================== Action Listeners ====================
+
     /** Action listener for the clear button. */
     private class ClearButtonListener implements ActionListener {
 
@@ -1321,16 +1769,7 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
                             JOptionPane.YES_NO_OPTION);
 
             if (confirm == JOptionPane.YES_OPTION) {
-                tableModel.clear();
-                autoSelect = true;
-                markedRows.clear();
-                regexMatchedRows.clear();
-                regexMatchDetails.clear();
-                currentMessage = null;
-                updateStatus();
-                jsonView.setText("");
-                rawView.setText("");
-                updateModifyView(null);
+                extension.clearDecodedMessages();
             }
         }
     }
@@ -1406,128 +1845,199 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel {
         }
     }
 
-    /** Action listener for the export button. */
+    /** Action listener for the export button — supports single and bulk export. */
     private class ExportButtonListener implements ActionListener {
 
         @Override
         public void actionPerformed(ActionEvent e) {
-            int selectedRow = messageTable.getSelectedRow();
-            if (selectedRow < 0) {
-                JOptionPane.showMessageDialog(
-                        CrimsonBlazorDecoderPanel.this,
-                        Constant.messages.getString("crimsonblazordecoder.export.noselection"),
-                        Constant.messages.getString("crimsonblazordecoder.export.dialog.title"),
-                        JOptionPane.WARNING_MESSAGE);
-                return;
+            JPopupMenu exportMenu = new JPopupMenu();
+
+            JMenuItem exportSelected = new JMenuItem(
+                    Constant.messages.getString("crimsonblazordecoder.export.selected.json"));
+            exportSelected.addActionListener(ev -> exportSingleMessage());
+            exportMenu.add(exportSelected);
+
+            JMenuItem exportAllJson = new JMenuItem(
+                    Constant.messages.getString("crimsonblazordecoder.export.all.json"));
+            exportAllJson.addActionListener(ev -> exportBulk("json", "all"));
+            exportMenu.add(exportAllJson);
+
+            JMenuItem exportMarkedJson = new JMenuItem(
+                    Constant.messages.getString("crimsonblazordecoder.export.marked.json"));
+            exportMarkedJson.addActionListener(ev -> exportBulk("json", "marked"));
+            exportMenu.add(exportMarkedJson);
+
+            JMenuItem exportAllNdjson = new JMenuItem(
+                    Constant.messages.getString("crimsonblazordecoder.export.all.ndjson"));
+            exportAllNdjson.addActionListener(ev -> exportBulk("ndjson", "all"));
+            exportMenu.add(exportAllNdjson);
+
+            JMenuItem exportHtml = new JMenuItem(
+                    Constant.messages.getString("crimsonblazordecoder.export.html"));
+            exportHtml.addActionListener(ev -> exportBulk("html", "all"));
+            exportMenu.add(exportHtml);
+
+            exportMenu.show(exportButton, 0, exportButton.getHeight());
+        }
+    }
+
+    private void exportSingleMessage() {
+        int selectedRow = messageTable.getSelectedRow();
+        if (selectedRow < 0) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    Constant.messages.getString("crimsonblazordecoder.export.noselection"),
+                    Constant.messages.getString("crimsonblazordecoder.export.dialog.title"),
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        int modelRow = messageTable.convertRowIndexToModel(selectedRow);
+        BlazorPackMessage message = tableModel.getMessageAt(modelRow);
+        boolean isJsonTab = detailTabbedPane.getSelectedIndex() == 0;
+
+        javax.swing.JFileChooser fileChooser = new javax.swing.JFileChooser();
+        String exportTitle = Constant.messages.getString("crimsonblazordecoder.export.dialog.title");
+        if (isJsonTab) {
+            fileChooser.setDialogTitle(
+                    Constant.messages.getString("crimsonblazordecoder.export.json.title"));
+            fileChooser.setSelectedFile(
+                    new File(
+                            "blazor_message_"
+                                    + message.getMessageId()
+                                    + "_"
+                                    + message.getTimestamp()
+                                    + ".json"));
+            fileChooser.setFileFilter(
+                    new javax.swing.filechooser.FileNameExtensionFilter(
+                            Constant.messages.getString("crimsonblazordecoder.export.extension.json"),
+                            "json"));
+        } else {
+            fileChooser.setDialogTitle(
+                    Constant.messages.getString("crimsonblazordecoder.export.raw.title"));
+            fileChooser.setSelectedFile(
+                    new File(
+                            "blazor_message_"
+                                    + message.getMessageId()
+                                    + "_"
+                                    + message.getTimestamp()
+                                    + ".raw"));
+            fileChooser.setFileFilter(
+                    new javax.swing.filechooser.FileNameExtensionFilter(
+                            Constant.messages.getString("crimsonblazordecoder.export.extension.raw"),
+                            "raw"));
+        }
+
+        int userSelection = fileChooser.showSaveDialog(this);
+        if (userSelection == javax.swing.JFileChooser.APPROVE_OPTION) {
+            File file = fileChooser.getSelectedFile();
+
+            if (file.exists()) {
+                int overwrite = JOptionPane.showConfirmDialog(
+                        this,
+                        Constant.messages.getString("crimsonblazordecoder.export.confirm.overwrite"),
+                        Constant.messages.getString("crimsonblazordecoder.export.confirm.overwrite.title"),
+                        JOptionPane.YES_NO_OPTION);
+                if (overwrite != JOptionPane.YES_OPTION) return;
             }
 
-            int modelRow = messageTable.convertRowIndexToModel(selectedRow);
-            BlazorPackMessage message = tableModel.getMessageAt(modelRow);
-            boolean isJsonTab = detailTabbedPane.getSelectedIndex() == 0;
-
-            javax.swing.JFileChooser fileChooser = new javax.swing.JFileChooser();
-            String exportTitle = Constant.messages.getString("crimsonblazordecoder.export.dialog.title");
             if (isJsonTab) {
-                fileChooser.setDialogTitle(
-                        Constant.messages.getString("crimsonblazordecoder.export.json.title"));
-                fileChooser.setSelectedFile(
-                        new java.io.File(
-                                "blazor_message_"
-                                        + message.getMessageId()
-                                        + "_"
-                                        + message.getTimestamp()
-                                        + ".json"));
-                fileChooser.setFileFilter(
-                        new javax.swing.filechooser.FileNameExtensionFilter(
-                                Constant.messages.getString("crimsonblazordecoder.export.extension.json"),
-                                "json"));
+                if (!file.getName().endsWith(".json")) {
+                    file = new File(file.getAbsolutePath() + ".json");
+                }
+                try (OutputStreamWriter writer =
+                        new OutputStreamWriter(
+                                new FileOutputStream(file),
+                                StandardCharsets.UTF_8)) {
+                    writer.write(message.toPrettyJson());
+                    JOptionPane.showMessageDialog(
+                            this,
+                            MessageFormat.format(
+                                    Constant.messages.getString("crimsonblazordecoder.export.success"),
+                                    file.getName()),
+                            exportTitle,
+                            JOptionPane.INFORMATION_MESSAGE);
+                } catch (Exception ex) {
+                    JOptionPane.showMessageDialog(
+                            this,
+                            MessageFormat.format(
+                                    Constant.messages.getString("crimsonblazordecoder.export.failed"),
+                                    ex.getMessage()),
+                            Constant.messages.getString("crimsonblazordecoder.export.error.title"),
+                            JOptionPane.ERROR_MESSAGE);
+                }
             } else {
-                fileChooser.setDialogTitle(
-                        Constant.messages.getString("crimsonblazordecoder.export.raw.title"));
-                fileChooser.setSelectedFile(
-                        new java.io.File(
-                                "blazor_message_"
-                                        + message.getMessageId()
-                                        + "_"
-                                        + message.getTimestamp()
-                                        + ".raw"));
-                fileChooser.setFileFilter(
-                        new javax.swing.filechooser.FileNameExtensionFilter(
-                                Constant.messages.getString("crimsonblazordecoder.export.extension.raw"),
-                                "raw"));
+                if (!file.getName().endsWith(".raw")) {
+                    file = new File(file.getAbsolutePath() + ".raw");
+                }
+                byte[] rawBytes = message.getRawBytes();
+                if (rawBytes == null) {
+                    JOptionPane.showMessageDialog(
+                            this,
+                            Constant.messages.getString("crimsonblazordecoder.export.norawdata"),
+                            Constant.messages.getString("crimsonblazordecoder.export.error.title"),
+                            JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
+                try (java.io.FileOutputStream fos = new FileOutputStream(file)) {
+                    fos.write(rawBytes);
+                    JOptionPane.showMessageDialog(
+                            this,
+                            MessageFormat.format(
+                                    Constant.messages.getString("crimsonblazordecoder.export.success"),
+                                    file.getName()),
+                            exportTitle,
+                            JOptionPane.INFORMATION_MESSAGE);
+                } catch (Exception ex) {
+                    JOptionPane.showMessageDialog(
+                            this,
+                            MessageFormat.format(
+                                    Constant.messages.getString("crimsonblazordecoder.export.failed"),
+                                    ex.getMessage()),
+                            Constant.messages.getString("crimsonblazordecoder.export.error.title"),
+                            JOptionPane.ERROR_MESSAGE);
+                }
             }
+        }
+    }
 
-            int userSelection = fileChooser.showSaveDialog(CrimsonBlazorDecoderPanel.this);
-            if (userSelection == javax.swing.JFileChooser.APPROVE_OPTION) {
-                java.io.File file = fileChooser.getSelectedFile();
+    private void exportBulk(String format, String scope) {
+        javax.swing.JFileChooser fileChooser = new javax.swing.JFileChooser();
+        String ext = format.equals("html") ? "html" : format.equals("ndjson") ? "ndjson" : "json";
+        fileChooser.setSelectedFile(new File("blazor_export_" + System.currentTimeMillis() + "." + ext));
+        fileChooser.setFileFilter(
+                new javax.swing.filechooser.FileNameExtensionFilter(
+                        ext.toUpperCase() + " Files (*." + ext + ")", ext));
 
-                // Confirm overwrite if file exists
-                if (file.exists()) {
-                    int overwrite = JOptionPane.showConfirmDialog(
-                            CrimsonBlazorDecoderPanel.this,
-                            Constant.messages.getString("crimsonblazordecoder.export.confirm.overwrite"),
-                            Constant.messages.getString("crimsonblazordecoder.export.confirm.overwrite.title"),
-                            JOptionPane.YES_NO_OPTION);
-                    if (overwrite != JOptionPane.YES_OPTION) return;
+        if (fileChooser.showSaveDialog(this) == javax.swing.JFileChooser.APPROVE_OPTION) {
+            File file = fileChooser.getSelectedFile();
+            if (!file.getName().endsWith("." + ext)) {
+                file = new File(file.getAbsolutePath() + "." + ext);
+            }
+            try {
+                String filePath = extension.exportMessages(format, scope);
+                if (filePath != null) {
+                    // Copy from temp to chosen location
+                    java.nio.file.Files.copy(
+                            java.nio.file.Paths.get(filePath),
+                            file.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    JOptionPane.showMessageDialog(
+                            this,
+                            MessageFormat.format(
+                                    Constant.messages.getString("crimsonblazordecoder.export.success"),
+                                    file.getName()),
+                            Constant.messages.getString("crimsonblazordecoder.export.dialog.title"),
+                            JOptionPane.INFORMATION_MESSAGE);
                 }
-
-                if (isJsonTab) {
-                    if (!file.getName().endsWith(".json")) {
-                        file = new java.io.File(file.getAbsolutePath() + ".json");
-                    }
-                    try (java.io.OutputStreamWriter writer =
-                            new java.io.OutputStreamWriter(
-                                    new java.io.FileOutputStream(file),
-                                    java.nio.charset.StandardCharsets.UTF_8)) {
-                        writer.write(message.toPrettyJson());
-                        JOptionPane.showMessageDialog(
-                                CrimsonBlazorDecoderPanel.this,
-                                MessageFormat.format(
-                                        Constant.messages.getString("crimsonblazordecoder.export.success"),
-                                        file.getName()),
-                                exportTitle,
-                                JOptionPane.INFORMATION_MESSAGE);
-                    } catch (Exception ex) {
-                        JOptionPane.showMessageDialog(
-                                CrimsonBlazorDecoderPanel.this,
-                                MessageFormat.format(
-                                        Constant.messages.getString("crimsonblazordecoder.export.failed"),
-                                        ex.getMessage()),
-                                Constant.messages.getString("crimsonblazordecoder.export.error.title"),
-                                JOptionPane.ERROR_MESSAGE);
-                    }
-                } else {
-                    if (!file.getName().endsWith(".raw")) {
-                        file = new java.io.File(file.getAbsolutePath() + ".raw");
-                    }
-                    byte[] rawBytes = message.getRawBytes();
-                    if (rawBytes == null) {
-                        JOptionPane.showMessageDialog(
-                                CrimsonBlazorDecoderPanel.this,
-                                Constant.messages.getString("crimsonblazordecoder.export.norawdata"),
-                                Constant.messages.getString("crimsonblazordecoder.export.error.title"),
-                                JOptionPane.WARNING_MESSAGE);
-                        return;
-                    }
-                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(file)) {
-                        fos.write(rawBytes);
-                        JOptionPane.showMessageDialog(
-                                CrimsonBlazorDecoderPanel.this,
-                                MessageFormat.format(
-                                        Constant.messages.getString("crimsonblazordecoder.export.success"),
-                                        file.getName()),
-                                exportTitle,
-                                JOptionPane.INFORMATION_MESSAGE);
-                    } catch (Exception ex) {
-                        JOptionPane.showMessageDialog(
-                                CrimsonBlazorDecoderPanel.this,
-                                MessageFormat.format(
-                                        Constant.messages.getString("crimsonblazordecoder.export.failed"),
-                                        ex.getMessage()),
-                                Constant.messages.getString("crimsonblazordecoder.export.error.title"),
-                                JOptionPane.ERROR_MESSAGE);
-                    }
-                }
+            } catch (Exception ex) {
+                JOptionPane.showMessageDialog(
+                        this,
+                        MessageFormat.format(
+                                Constant.messages.getString("crimsonblazordecoder.export.failed"),
+                                ex.getMessage()),
+                        Constant.messages.getString("crimsonblazordecoder.export.error.title"),
+                        JOptionPane.ERROR_MESSAGE);
             }
         }
     }

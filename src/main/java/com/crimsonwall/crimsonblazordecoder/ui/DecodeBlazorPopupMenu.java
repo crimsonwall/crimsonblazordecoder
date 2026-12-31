@@ -30,6 +30,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.parosproxy.paros.Constant;
 import org.parosproxy.paros.control.Control;
+import org.parosproxy.paros.db.DatabaseException;
 import org.parosproxy.paros.extension.ExtensionPopupMenuItem;
 import org.parosproxy.paros.view.View;
 import com.crimsonwall.crimsonblazordecoder.ExtensionCrimsonBlazorDecoder;
@@ -41,139 +42,65 @@ import org.zaproxy.zap.extension.websocket.ExtensionWebSocket;
 import org.zaproxy.zap.extension.websocket.WebSocketMessage;
 import org.zaproxy.zap.extension.websocket.WebSocketChannelDTO;
 import org.zaproxy.zap.extension.websocket.WebSocketMessageDTO;
+import org.zaproxy.zap.extension.websocket.ui.WebSocketMessagesView;
 
 /**
- * Popup menu item for decoding stored WebSocket messages as Blazor Pack.
+ * Popup menu item "Decode All Blazor Frames". It decodes all stored WebSocket messages.
  *
- * <p>Provides two actions:
- * <ul>
- *   <li>"Decode as Blazor Pack" — decodes the selected WebSocket message</li>
- *   <li>"Decode All Blazor Frames" — bulk decodes all stored WebSocket messages</li>
- * </ul>
+ * <p>{@link DecodeSelectedPopupMenu} decodes the one message that the user selects.
  */
 public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
 
     private static final Logger LOGGER = LogManager.getLogger(DecodeBlazorPopupMenu.class);
     private static final long serialVersionUID = 1L;
 
+    /** The value that tells the WebSocket add-on to give the full payload. */
+    private static final int FULL_PAYLOAD = -1;
+
     private final ExtensionCrimsonBlazorDecoder extension;
-    private final boolean bulkMode;
 
     /** The old frames that the last bulk decode did not add. */
     private volatile int skippedOld;
 
     /**
-     * Creates a popup menu item for decoding Blazor messages.
+     * Creates the menu item.
      *
      * @param extension the parent extension
-     * @param bulkMode if true, decode all messages; if false, decode selected only
      */
-    public DecodeBlazorPopupMenu(ExtensionCrimsonBlazorDecoder extension, boolean bulkMode) {
-        super(bulkMode
-                ? Constant.messages.getString("crimsonblazordecoder.decode.bulk")
-                : Constant.messages.getString("crimsonblazordecoder.decode.selected"));
+    public DecodeBlazorPopupMenu(ExtensionCrimsonBlazorDecoder extension) {
+        super(Constant.messages.getString("crimsonblazordecoder.decode.bulk"));
         this.extension = extension;
-        this.bulkMode = bulkMode;
         addActionListener(e -> performDecode());
     }
 
-    /**
-     * Only enable this menu item when right-clicking inside the WebSocket messages table.
-     *
-     * <p>Without this override the menu would appear on every ZAP panel (History, Search, etc.),
-     * but Blazor Pack decoding only makes sense in the WebSockets tab.
-     *
-     * @param invoker the component that was right-clicked
-     * @return {@code true} if the invoker is the WebSocket messages table
-     */
+    /** Shows the item only on the WebSocket messages table. */
     @Override
     public boolean isEnableForComponent(Component invoker) {
-        if (invoker instanceof JTable && "websocket.table".equals(invoker.getName())) {
-            return true;
-        }
-        return false;
+        return invoker instanceof JTable
+                && WebSocketMessagesView.PANEL_NAME.equals(invoker.getName());
     }
 
     private void performDecode() {
         ExtensionWebSocket wsExt =
                 Control.getSingleton().getExtensionLoader().getExtension(ExtensionWebSocket.class);
-        if (wsExt == null) {
-            return;
-        }
-
         BlazorPackDecoder decoder = extension.getDecoder();
-        if (decoder == null) {
-            return;
-        }
-
-        if (bulkMode) {
+        if (wsExt != null && decoder != null) {
             decodeAll(decoder, wsExt);
-        } else {
-            decodeSelected(decoder, wsExt);
         }
     }
 
-    private void decodeSelected(BlazorPackDecoder decoder, ExtensionWebSocket wsExt) {
-        // This popup is invoked from the WebSocket messages table. The selected message
-        // is retrieved from the WebSocket extension's current selection.
-        try {
-            List<WebSocketMessageDTO> messages = wsExt.getWebsocketMessages(
-                    null, null, null, 0, 0, 0);
-            if (messages == null || messages.isEmpty()) {
-                showInfo(Constant.messages.getString("crimsonblazordecoder.decode.noselection"));
-                return;
-            }
-
-            // Decode the last (most recent) message — this matches the typical use case of
-            // right-clicking a selected message in the WebSocket tab.
-            WebSocketMessageDTO wsMsg = messages.get(messages.size() - 1);
-            Object payloadObj = wsMsg.getPayload();
-            byte[] payload;
-            if (payloadObj instanceof byte[]) {
-                payload = (byte[]) payloadObj;
-            } else if (payloadObj instanceof String) {
-                payload = ((String) payloadObj).getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            } else {
-                showInfo(Constant.messages.getString("crimsonblazordecoder.decode.noselection"));
-                return;
-            }
-
-            if (payload.length == 0 || payload.length > DecoderUtils.MAX_PAYLOAD_SIZE) {
-                return;
-            }
-
-            boolean isTextFrame = wsMsg.getOpcode() == WebSocketMessage.OPCODE_TEXT;
-            BlazorPackMessage decoded = decoder.decode(payload, isTextFrame);
-            if (decoded != null) {
-                WebSocketChannelDTO channel = wsMsg.getChannel();
-                if (channel != null) {
-                    decoded.setMessageId(channel.getId());
-                }
-                decoded.setBinary(!isTextFrame);
-                decoded.setOutgoing(wsMsg.isOutgoing());
-                extension.addDecodedMessage(decoded);
-
-                if (View.isInitialised()) {
-                    java.awt.EventQueue.invokeLater(() ->
-                            JOptionPane.showMessageDialog(
-                                    null,
-                                    Constant.messages.getString("crimsonblazordecoder.decode.selected") + ": OK",
-                                    Constant.messages.getString("crimsonblazordecoder.decode.dialog.title"),
-                                    JOptionPane.INFORMATION_MESSAGE));
-                }
-            } else {
-                if (View.isInitialised()) {
-                    java.awt.EventQueue.invokeLater(() ->
-                            JOptionPane.showMessageDialog(
-                                    null,
-                                    "Message could not be decoded as Blazor Pack.",
-                                    Constant.messages.getString("crimsonblazordecoder.decode.dialog.title"),
-                                    JOptionPane.WARNING_MESSAGE));
-                }
-            }
-        } catch (Exception e) {
-            LOGGER.error("Error during selected message decode", e);
-        }
+    /** Reads all stored frames with their full payload. */
+    static List<WebSocketMessageDTO> readAll(ExtensionWebSocket wsExt) throws DatabaseException {
+        // The criteria need a channel object. An empty one selects all channels.
+        List<WebSocketMessageDTO> messages =
+                wsExt.getWebsocketMessages(
+                        new WebSocketMessageDTO(new WebSocketChannelDTO()),
+                        null,
+                        null,
+                        0,
+                        Integer.MAX_VALUE,
+                        FULL_PAYLOAD);
+        return messages == null ? Collections.emptyList() : messages;
     }
 
     /** Decodes the stored frames on a worker thread. The UI stays usable. */
@@ -183,12 +110,7 @@ public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
             protected int[] doInBackground() throws Exception {
                 // Read the value before the frames, so that the frames belong to this session.
                 long generation = extension.getSessionGeneration();
-                List<WebSocketMessageDTO> messages =
-                        wsExt.getWebsocketMessages(null, null, null, 0, 0, 0);
-                return decodeStored(
-                        decoder,
-                        messages == null ? Collections.emptyList() : messages,
-                        generation);
+                return decodeStored(decoder, readAll(wsExt), generation);
             }
 
             @Override

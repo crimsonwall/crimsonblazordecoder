@@ -17,6 +17,16 @@
  */
 package com.crimsonwall.crimsonblazordecoder.ui;
 
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.verify;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import org.zaproxy.zap.extension.websocket.ui.WebSocketMessagesViewModel;
+import org.zaproxy.zap.extension.websocket.ui.WebSocketMessagesView;
+import org.zaproxy.zap.extension.websocket.ExtensionWebSocket;
+import org.mockito.ArgumentCaptor;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
@@ -163,7 +173,7 @@ class PanelReviewTest {
     }
 
     private int[] decodeAll(List<WebSocketMessageDTO> frames, long generation) {
-        return new DecodeBlazorPopupMenu(zap.extension, true)
+        return new DecodeBlazorPopupMenu(zap.extension)
                 .decodeStored(new BlazorPackDecoder(), frames, generation);
     }
 
@@ -214,7 +224,7 @@ class PanelReviewTest {
             message.setTimestamp(i + 1);
             zap.extension.getMessageStore().add(message);
         }
-        DecodeBlazorPopupMenu menu = new DecodeBlazorPopupMenu(zap.extension, true);
+        DecodeBlazorPopupMenu menu = new DecodeBlazorPopupMenu(zap.extension);
 
         menu.decodeStored(
                 new BlazorPackDecoder(),
@@ -222,5 +232,50 @@ class PanelReviewTest {
                 zap.extension.getSessionGeneration());
 
         assertEquals(1, menu.getSkippedOld());
+    }
+
+    // The user selects a row. The newest message must not replace that row.
+    @Test
+    void decodeSelectedDecodesTheSelectedRowOnly() throws Exception {
+        zap.extension.getMessageStore().setListener(null);
+        WebSocketMessagesViewModel model = mock(WebSocketMessagesViewModel.class);
+        when(model.getRowCount()).thenReturn(2);
+        when(model.getColumnCount()).thenReturn(1);
+        doReturn(Object.class).when(model).getColumnClass(0);
+        when(model.getDTO(0)).thenReturn(stored(1111, blazorFrame()));
+        when(model.getDTO(1)).thenReturn(stored(2222, blazorFrame()));
+        JTable table = new JTable(model);
+        table.setName(WebSocketMessagesView.PANEL_NAME);
+        table.setRowSelectionInterval(0, 0);
+        DecodeSelectedPopupMenu menu = new DecodeSelectedPopupMenu(zap.extension);
+
+        assertTrue(menu.isEnableForComponent(table));
+        menu.doClick();
+
+        List<BlazorPackMessage> messages = zap.extension.getMessageStore().snapshot();
+        assertEquals(1, messages.size());
+        assertEquals(1111, messages.get(0).getTimestamp());
+    }
+
+    // The WebSocket add-on fails on null criteria. A payload limit would cut long frames.
+    @Test
+    void decodeAllAsksForEveryFrameWithItsFullPayload() throws Exception {
+        ExtensionWebSocket ws = mock(ExtensionWebSocket.class);
+
+        DecodeBlazorPopupMenu.readAll(ws);
+
+        ArgumentCaptor<WebSocketMessageDTO> criteria =
+                ArgumentCaptor.forClass(WebSocketMessageDTO.class);
+        verify(ws)
+                .getWebsocketMessages(
+                        criteria.capture(),
+                        isNull(),
+                        isNull(),
+                        eq(0),
+                        eq(Integer.MAX_VALUE),
+                        eq(-1));
+        // The query reads these fields. Each one must be empty, not absent.
+        assertNull(criteria.getValue().getChannel().getId());
+        assertNull(criteria.getValue().isOutgoing());
     }
 }

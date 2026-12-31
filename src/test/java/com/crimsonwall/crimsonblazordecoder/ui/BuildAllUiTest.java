@@ -51,8 +51,8 @@ class BuildAllUiTest {
                     () -> {
                         assertNotNull(new CrimsonBlazorDecoderPanel(zap.extension));
                         assertNotNull(new OptionsRegexPanel(zap.extension));
-                        assertNotNull(new DecodeBlazorPopupMenu(zap.extension, false));
-                        assertNotNull(new DecodeBlazorPopupMenu(zap.extension, true));
+                        assertNotNull(new DecodeSelectedPopupMenu(zap.extension));
+                        assertNotNull(new DecodeBlazorPopupMenu(zap.extension));
                     });
         } finally {
             zap.extension.unload();

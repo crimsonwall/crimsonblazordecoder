@@ -2,10 +2,13 @@
 
 All notable changes to this add-on will be documented in this file.
 
-## Unreleased
+## [2.0.2] - 2026-12-31
 
 ### Fixed
 
+- "Decode as Blazor Pack" and "Decode All Blazor Frames" work. Both failed with a `NullPointerException` before.
+- "Decode as Blazor Pack" decodes the selected message, not the newest one. Select exactly one row.
+- "Decode All Blazor Frames" reads each frame with its full payload.
 - An invocation that has an invocation ID shows the correct method name. StartCircuit is typed correctly.
 - Pings no longer hide later messages of a frame. Skipped messages are marked and logged.
 - Brackets in a string no longer stop the parse of a text record. The rules read rejected records.

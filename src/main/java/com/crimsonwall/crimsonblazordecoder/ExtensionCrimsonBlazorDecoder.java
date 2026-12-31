@@ -50,6 +50,7 @@ import com.crimsonwall.crimsonblazordecoder.regex.RegexStorage;
 import com.crimsonwall.crimsonblazordecoder.scan.BlazorRegexPassiveScanRule;
 import com.crimsonwall.crimsonblazordecoder.ui.CrimsonBlazorDecoderPanel;
 import com.crimsonwall.crimsonblazordecoder.ui.DecodeBlazorPopupMenu;
+import com.crimsonwall.crimsonblazordecoder.ui.DecodeSelectedPopupMenu;
 import com.crimsonwall.crimsonblazordecoder.ui.OptionsRegexPanel;
 import org.zaproxy.zap.extension.websocket.ExtensionWebSocket;
 import org.zaproxy.zap.extension.websocket.WebSocketChannelDTO;
@@ -154,9 +155,9 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
 
             // Register popup menus for historical decode (feature 1.3)
             extensionHook.getHookMenu().addPopupMenuItem(
-                    new DecodeBlazorPopupMenu(this, false));
+                    new DecodeSelectedPopupMenu(this));
             extensionHook.getHookMenu().addPopupMenuItem(
-                    new DecodeBlazorPopupMenu(this, true));
+                    new DecodeBlazorPopupMenu(this));
         }
 
         // Register API (feature 3.4)

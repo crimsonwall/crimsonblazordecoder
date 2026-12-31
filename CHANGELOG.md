@@ -2,6 +2,12 @@
 
 All notable changes to this add-on will be documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- An invocation that has an invocation ID shows the correct method name. StartCircuit is typed correctly.
+
 ## [2.0.1] - 2026-12-30
 
 ### Fixed

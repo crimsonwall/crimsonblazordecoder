@@ -765,7 +765,12 @@ public class BlazorPackDecoder {
         List<Object> arguments = null;
         String invocationId = null;
 
-        // Find target (string), arguments (list), and invocationId in the array
+        // The target is at index 3. The invocation id at index 2 is also a string.
+        if (list.size() > 3 && list.get(3) instanceof String name && !name.isEmpty()) {
+            target = name;
+        }
+
+        // Find the arguments. For other shapes, also find the target.
         for (Object item : list) {
             if (item instanceof String && target == null) {
                 String str = (String) item;

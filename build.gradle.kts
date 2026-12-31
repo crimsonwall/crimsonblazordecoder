@@ -82,6 +82,8 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    // The tests use in-memory databases and large message lists. The default heap is too small.
+    maxHeapSize = "1g"
     // Use a temporary home directory. The tests must not change the real ZAP home.
     val zapTestHome = layout.buildDirectory.dir("test-zap-home").get().asFile
     systemProperty("user.home", zapTestHome.absolutePath)

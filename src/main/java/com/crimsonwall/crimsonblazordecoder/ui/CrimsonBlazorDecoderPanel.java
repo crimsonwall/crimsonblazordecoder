@@ -109,6 +109,12 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel
     private boolean modifyTabVisible = false;
     private JTabbedPane detailTabbedPane;
     private BlazorPackMessage currentMessage;
+
+    /** The message that fills the Modify tab. The tab keeps the user text for this message. */
+    private BlazorPackMessage modifyMessage;
+
+    /** The message that fills the Notes tab. The tab keeps the user text for this message. */
+    private BlazorPackMessage notesMessage;
     private boolean autoSelect = true;
     private JButton clearButton;
     private JButton exportButton;
@@ -867,12 +873,20 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel
         Set<BlazorPackMessage> gone = new HashSet<>(removed);
         SwingUtilities.invokeLater(
                 () -> {
-                    int count = 0;
-                    while (count < tableModel.getRowCount()
-                            && gone.contains(tableModel.getMessageAt(count))) {
-                        count++;
+                    // The removed rows are not always the first rows. Remove each block.
+                    int end = tableModel.getRowCount();
+                    while (end > 0) {
+                        if (!gone.contains(tableModel.getMessageAt(end - 1))) {
+                            end--;
+                            continue;
+                        }
+                        int start = end - 1;
+                        while (start > 0 && gone.contains(tableModel.getMessageAt(start - 1))) {
+                            start--;
+                        }
+                        tableModel.removeRange(start, end - start);
+                        end = start;
                     }
-                    tableModel.removeFirst(count);
                     updateStatus();
                 });
     }
@@ -945,6 +959,7 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel
         tableModel.clear();
         autoSelect = true;
         currentMessage = null;
+        notesMessage = null;
         updateStatus();
         jsonView.setText("");
         rawView.setText("");
@@ -1015,8 +1030,11 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel
 
         updateModifyView(currentMessage);
 
-        // Update notes
-        notesArea.setText(currentMessage.getNotes() != null ? currentMessage.getNotes() : "");
+        // Update notes. A table change must not replace the text that the user types.
+        if (currentMessage != notesMessage) {
+            notesMessage = currentMessage;
+            notesArea.setText(currentMessage.getNotes() != null ? currentMessage.getNotes() : "");
+        }
 
         // Diff tab for RENDER_BATCH (feature 3.5)
         if (currentMessage.getMessageType() == BlazorPackMessageType.RENDER_BATCH) {
@@ -1031,13 +1049,21 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel
 
     /** Show or hide the Modify tab and populate it based on the currently selected message. */
     private void updateModifyView(BlazorPackMessage message) {
-        modifyStatusLabel.setText(" ");
-
         boolean shouldShow =
                 message != null
                         && message.isOutgoing()
                         && message.getRawPayload() != null
                         && !message.getRawPayload().isEmpty();
+
+        // The table selects the same message again after it removes old rows. Keep the edit.
+        if (shouldShow && modifyTabVisible && message == modifyMessage) {
+            boolean active = extension.isChannelActive(message.getMessageId());
+            modifyView.setEditable(active);
+            sendPacketButton.setEnabled(active && !sendInProgress);
+            return;
+        }
+        modifyMessage = shouldShow ? message : null;
+        modifyStatusLabel.setText(" ");
 
         if (shouldShow && !modifyTabVisible) {
             detailTabbedPane.insertTab(
@@ -1618,65 +1644,65 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel
                 return;
             }
             // Remove 10% (at least 1) to amortise the O(n) index shifting cost
-            removeFirst(Math.max(1, BlazorMessageStore.MAX_MESSAGES / 10));
+            removeRange(0, Math.max(1, BlazorMessageStore.MAX_MESSAGES / 10));
         }
 
-        /** Removes rows from the start and moves the row state with them. */
-        public void removeFirst(int count) {
-            int removeCount = count;
-            if (removeCount <= 0 || messages.isEmpty()) {
+        /** Removes a block of rows and moves the row state with the rows after it. */
+        void removeRange(int from, int count) {
+            int removeCount = Math.min(count, messages.size() - from);
+            if (removeCount <= 0) {
                 return;
             }
-            if (removeCount > messages.size()) {
-                removeCount = messages.size();
-            }
 
-            messages.subList(0, removeCount).clear();
+            messages.subList(from, from + removeCount).clear();
 
-            // Shift tracked indices down by removeCount, dropping those that fall below 0
-            Set<Integer> shifted = new HashSet<>();
-            for (Integer idx : markedRows) {
-                int newIdx = idx - removeCount;
-                if (newIdx >= 0) shifted.add(newIdx);
-            }
-            markedRows.clear();
-            markedRows.addAll(shifted);
+            // Rows before the block stay. Rows in the block go. Later rows move up.
+            java.util.function.IntUnaryOperator move =
+                    row -> row < from ? row : row < from + removeCount ? -1 : row - removeCount;
 
-            Set<Integer> shiftedRegex = new HashSet<>();
-            for (Integer idx : regexMatchedRows) {
-                int newIdx = idx - removeCount;
-                if (newIdx >= 0) shiftedRegex.add(newIdx);
-            }
-            regexMatchedRows.clear();
-            regexMatchedRows.addAll(shiftedRegex);
+            moveRows(markedRows, move);
+            moveRows(regexMatchedRows, move);
 
-            Map<Integer, Set<String>> shiftedDetails = new java.util.HashMap<>();
-            for (Map.Entry<Integer, Set<String>> e : regexMatchDetails.entrySet()) {
-                int newKey = e.getKey() - removeCount;
-                if (newKey >= 0) shiftedDetails.put(newKey, e.getValue());
-            }
+            Map<Integer, Set<String>> movedDetails = new java.util.HashMap<>();
+            regexMatchDetails.forEach(
+                    (row, names) -> {
+                        int newRow = move.applyAsInt(row);
+                        if (newRow >= 0) movedDetails.put(newRow, names);
+                    });
             regexMatchDetails.clear();
-            regexMatchDetails.putAll(shiftedDetails);
+            regexMatchDetails.putAll(movedDetails);
 
-            // Shift correlation maps
-            Map<String, Integer> shiftedInvocations = new java.util.HashMap<>();
-            for (Map.Entry<String, Integer> e : invocationToRow.entrySet()) {
-                int newIdx = e.getValue() - removeCount;
-                if (newIdx >= 0) shiftedInvocations.put(e.getKey(), newIdx);
-            }
+            // Move the correlation maps
+            Map<String, Integer> movedInvocations = new java.util.HashMap<>();
+            invocationToRow.forEach(
+                    (id, row) -> {
+                        int newRow = move.applyAsInt(row);
+                        if (newRow >= 0) movedInvocations.put(id, newRow);
+                    });
             invocationToRow.clear();
-            invocationToRow.putAll(shiftedInvocations);
+            invocationToRow.putAll(movedInvocations);
 
-            Map<Integer, Integer> shiftedCorrelated = new java.util.HashMap<>();
-            for (Map.Entry<Integer, Integer> e : correlatedRows.entrySet()) {
-                int newKey = e.getKey() - removeCount;
-                int newVal = e.getValue() - removeCount;
-                if (newKey >= 0 && newVal >= 0) shiftedCorrelated.put(newKey, newVal);
-            }
+            Map<Integer, Integer> movedCorrelated = new java.util.HashMap<>();
+            correlatedRows.forEach(
+                    (key, value) -> {
+                        int newKey = move.applyAsInt(key);
+                        int newValue = move.applyAsInt(value);
+                        if (newKey >= 0 && newValue >= 0) movedCorrelated.put(newKey, newValue);
+                    });
             correlatedRows.clear();
-            correlatedRows.putAll(shiftedCorrelated);
+            correlatedRows.putAll(movedCorrelated);
 
-            fireTableRowsDeleted(0, removeCount - 1);
+            fireTableRowsDeleted(from, from + removeCount - 1);
+        }
+
+        private void moveRows(Set<Integer> rows, java.util.function.IntUnaryOperator move) {
+            Set<Integer> moved = new HashSet<>();
+            for (Integer row : rows) {
+                int newRow = move.applyAsInt(row);
+                if (newRow >= 0) moved.add(newRow);
+            }
+            rows.clear();
+            rows.addAll(moved);
         }
 
         public BlazorPackMessage getMessageAt(int row) {

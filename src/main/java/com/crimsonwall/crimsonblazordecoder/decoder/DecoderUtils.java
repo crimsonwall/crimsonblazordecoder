@@ -29,14 +29,23 @@ public final class DecoderUtils {
     static final int MAX_JSON_DEPTH = 64;
 
     /**
-     * Returns true when the text nests brackets too deeply. It also counts brackets in strings,
-     * because json-lib reads some strings as JSON.
+     * Returns true when the text nests brackets too deeply. It does not count brackets in strings.
+     * json-lib can read a string as JSON. The callers catch StackOverflowError for that case.
      */
     static boolean isTooDeep(String text) {
         int depth = 0;
+        char quote = 0;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
-            if (c == '[' || c == '{') {
+            if (quote != 0) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == quote) {
+                    quote = 0;
+                }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '[' || c == '{') {
                 if (++depth > MAX_JSON_DEPTH) {
                     return true;
                 }

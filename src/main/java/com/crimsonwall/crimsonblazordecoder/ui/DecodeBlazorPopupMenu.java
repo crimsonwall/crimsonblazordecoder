@@ -178,10 +178,14 @@ public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
         new SwingWorker<int[], Void>() {
             @Override
             protected int[] doInBackground() throws Exception {
+                // Read the value before the frames, so that the frames belong to this session.
+                long generation = extension.getSessionGeneration();
                 List<WebSocketMessageDTO> messages =
                         wsExt.getWebsocketMessages(null, null, null, 0, 0, 0);
                 return decodeStored(
-                        decoder, messages == null ? Collections.emptyList() : messages);
+                        decoder,
+                        messages == null ? Collections.emptyList() : messages,
+                        generation);
             }
 
             @Override
@@ -199,7 +203,11 @@ public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
                 LOGGER.info("Bulk decode: {} decoded from {} checked", counts[0], counts[1]);
                 showInfo(
                         Constant.messages.getString(
-                                "crimsonblazordecoder.decode.bulk.result", counts[0], counts[1]));
+                                counts[2] == 0
+                                        ? "crimsonblazordecoder.decode.bulk.result"
+                                        : "crimsonblazordecoder.decode.bulk.stopped",
+                                counts[0],
+                                counts[1]));
             }
         }.execute();
     }
@@ -207,9 +215,12 @@ public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
     /**
      * Adds the stored Blazor frames that are not in the message list.
      *
-     * @return the number of added messages and the number of checked frames
+     * @param generation the session generation of the frames
+     * @return the number of added messages, the number of checked frames, and 1 when a session
+     *     change stopped the work
      */
-    int[] decodeStored(BlazorPackDecoder decoder, List<WebSocketMessageDTO> messages) {
+    int[] decodeStored(
+            BlazorPackDecoder decoder, List<WebSocketMessageDTO> messages, long generation) {
         // Count the messages that are already in the list.
         Map<String, Integer> known = new HashMap<>();
         BlazorMessageStore store = extension.getMessageStore();
@@ -218,6 +229,8 @@ public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
                 known.merge(key(message), 1, Integer::sum);
             }
         }
+        // Frames up to this time left the list because of a limit. Do not add them again.
+        long removedUpTo = store == null ? Long.MIN_VALUE : store.getRemovedUpTo();
         int decodedCount = 0;
         int totalChecked = 0;
         for (WebSocketMessageDTO wsMsg : messages) {
@@ -257,16 +270,21 @@ public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
             decoded.setOutgoing(Boolean.TRUE.equals(wsMsg.isOutgoing()));
             if (wsMsg.getTimestamp() != null) {
                 decoded.setTimestamp(wsMsg.getTimestamp());
+                if (decoded.getTimestamp() <= removedUpTo) {
+                    continue;
+                }
             }
             Integer count = known.get(key(decoded));
             if (count != null && count > 0) {
                 known.put(key(decoded), count - 1);
                 continue;
             }
-            extension.addDecodedMessage(decoded);
+            if (!extension.addDecodedMessage(decoded, generation)) {
+                return new int[] {decodedCount, totalChecked, 1};
+            }
             decodedCount++;
         }
-        return new int[] {decodedCount, totalChecked};
+        return new int[] {decodedCount, totalChecked, 0};
     }
 
     /** Identifies one frame by channel, time, direction and the start of its text. */

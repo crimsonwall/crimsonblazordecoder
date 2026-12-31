@@ -17,10 +17,7 @@
  */
 package com.crimsonwall.crimsonblazordecoder.scan;
 
-import java.util.List;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.LinkedHashSet;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -31,6 +28,7 @@ import com.crimsonwall.crimsonblazordecoder.ExtensionCrimsonBlazorDecoder;
 import com.crimsonwall.crimsonblazordecoder.decoder.BlazorPackMessage;
 import com.crimsonwall.crimsonblazordecoder.regex.RegexConfig;
 import com.crimsonwall.crimsonblazordecoder.regex.RegexEntry;
+import com.crimsonwall.crimsonblazordecoder.regex.RegexMatcher;
 
 /**
  * WebSocket passive scan rule that applies the Blazor Decoder regex engine to decoded messages.
@@ -45,9 +43,6 @@ public class BlazorRegexPassiveScanRule extends PluginPassiveScanner {
 
     private static final int PLUGIN_ID = 60200;
     private static final String NAME = "Crimson Blazor Decoder - Regex Scan";
-
-    /** Maximum regex input length per message. */
-    private static final int MAX_REGEX_INPUT = 5000;
 
     private ExtensionCrimsonBlazorDecoder extension;
 
@@ -100,42 +95,14 @@ public class BlazorRegexPassiveScanRule extends PluginPassiveScanner {
             return;
         }
 
-        String json = message.toDecodedJson();
-        if (json == null || json.isEmpty()) {
-            return;
-        }
-
-        if (json.length() > MAX_REGEX_INPUT) {
-            json = json.substring(0, MAX_REGEX_INPUT);
-        }
-
-        boolean outgoing = message.isOutgoing();
-        List<RegexEntry> entries =
-                outgoing ? config.getActiveC2SEntries() : config.getActiveS2CEntries();
-
-        Set<String> matchedRules = new LinkedHashSet<>();
-
-        for (RegexEntry entry : entries) {
-            if (!entry.isRaiseAlert()) {
-                continue;
-            }
-
-            Pattern p = entry.getCompiledPattern();
-            if (p == null) {
-                continue;
-            }
-
-            try {
-                Matcher m = p.matcher(json);
-                if (m.find()) {
-                    matchedRules.add(entry.getName());
-                    LOGGER.debug(
-                            "Passive scan match: rule={}, channel={}", entry.getName(), channelId);
-                }
-            } catch (Exception e) {
-                // Skip individual pattern errors
-            }
-        }
+        // Use the same matcher as the message store. Keep only the rules that raise alerts.
+        Set<String> matchedRules = new LinkedHashSet<>(RegexMatcher.findMatches(message, config));
+        matchedRules.retainAll(
+                config.getEntries().stream()
+                        .filter(RegexEntry::isRaiseAlert)
+                        .map(RegexEntry::getName)
+                        .toList());
+        LOGGER.debug("Passive scan matches: {}, channel={}", matchedRules, channelId);
 
         // Delegate alert creation to BlazorAlertHelper for proper ZAP integration
         if (!matchedRules.isEmpty()) {

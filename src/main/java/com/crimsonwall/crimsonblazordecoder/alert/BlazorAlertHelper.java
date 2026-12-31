@@ -20,7 +20,6 @@ package com.crimsonwall.crimsonblazordecoder.alert;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.IntFunction;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -32,7 +31,6 @@ import org.parosproxy.paros.network.HttpMalformedHeaderException;
 import org.parosproxy.paros.network.HttpMessage;
 import org.zaproxy.zap.extension.alert.ExtensionAlert;
 import com.crimsonwall.crimsonblazordecoder.decoder.BlazorPackMessage;
-import com.crimsonwall.crimsonblazordecoder.regex.BoundedCharSequence;
 import com.crimsonwall.crimsonblazordecoder.regex.RegexMatcher;
 import com.crimsonwall.crimsonblazordecoder.regex.RegexConfig;
 import com.crimsonwall.crimsonblazordecoder.regex.RegexEntry;
@@ -195,26 +193,15 @@ public class BlazorAlertHelper {
             return null;
         }
 
-        String json = RegexMatcher.matchInput(message);
-        if (json.isEmpty()) {
+        // Use the same texts as the rule check.
+        String match = RegexMatcher.find(p, entry.getName(), RegexMatcher.matchInputs(message));
+        if (match == null) {
             return null;
         }
-
-        try {
-            Matcher m =
-                    p.matcher(
-                            new BoundedCharSequence(
-                                    json, BoundedCharSequence.limitFor(json.length())));
-            if (m.find()) {
-                String match = m.group();
-                return match.length() > MAX_EVIDENCE_LENGTH
-                        ? match.substring(0, MAX_EVIDENCE_LENGTH)
-                        : match;
-            }
-        } catch (Exception | StackOverflowError e) {
-            // Pattern matching failed
-        }
-        return null;
+        // group() of a bounded sequence returns a normal string.
+        return match.length() > MAX_EVIDENCE_LENGTH
+                ? match.substring(0, MAX_EVIDENCE_LENGTH)
+                : match;
     }
 
     /** Normalise evidence for de-duplication by trimming and collapsing whitespace. */

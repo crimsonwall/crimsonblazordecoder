@@ -130,8 +130,9 @@ Once built, install the add-on via **Tools > Manage Add-ons > Load Add-on from F
 - Maximum 10,000 messages stored in memory
 - JSON display truncated to 50,000 characters
 - Hex dump display truncated to 4,096 bytes
-- Regex matching limited to 5,000 characters per payload
-- Character access limited to 100,000 per regex pattern (prevents catastrophic backtracking)
+- Regex matching limited to 5,000 characters for each message of a frame
+- At most 500 messages of one frame are checked, plus Pings. The last message is always checked
+- Each regex has a character read limit that grows with the input (prevents catastrophic backtracking)
 
 ## License
 

@@ -108,8 +108,8 @@
 <h3>How Regex Matching Works</h3>
 <ul>
 <li><strong>Scope</strong> — Regex matching is scoped to the decoded data fields only. Metadata fields (timestamp, messageId, rawPayload) are excluded to prevent false positives.</li>
-<li><strong>Truncation</strong> — Payloads are truncated to 5000 characters for regex matching to maintain performance.</li>
-<li><strong>Safeguards</strong> — Protection against catastrophic backtracking: character access is limited to 100,000 per pattern match.</li>
+<li><strong>Truncation</strong> — Each message of a frame is truncated to 5000 characters for regex matching. At most 500 messages of one frame are checked. The last message is always checked.</li>
+<li><strong>Safeguards</strong> — Protection against catastrophic backtracking: each pattern has a character read limit that grows with the input.</li>
 <li><strong>Direction filtering</strong> — Rules can be enabled separately for Client→Server and Server→Client messages.</li>
 </ul>
 <h3>Visual Indicators</h3>
@@ -174,8 +174,8 @@
 <li>Maximum 10,000 messages stored in memory (oldest removed when limit reached)</li>
 <li>JSON display truncated to 50,000 characters</li>
 <li>Hex dump display truncated to 4,096 bytes</li>
-<li>Regex matching limited to 5,000 characters per payload</li>
-<li>Character access limited to 100,000 per regex pattern (prevents catastrophic backtracking)</li>
+<li>Regex matching limited to 5,000 characters for each message of a frame</li>
+<li>Each regex has a character read limit that grows with the input (prevents catastrophic backtracking)</li>
 </ul>
 <h2>Troubleshooting</h2>
 <p><strong>No messages appearing?</strong></p>

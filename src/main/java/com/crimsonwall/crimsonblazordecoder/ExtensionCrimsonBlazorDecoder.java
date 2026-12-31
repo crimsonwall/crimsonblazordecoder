@@ -86,6 +86,10 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
     private volatile BlazorPackDecoder decoder;
     private volatile CrimsonBlazorDecoderPanel blazerPanel;
     private volatile CrimsonBlazorDecoderObserver webSocketObserver;
+    /** Changes when the session changes or the add-on unloads. */
+    private final java.util.concurrent.atomic.AtomicLong sessionGeneration =
+            new java.util.concurrent.atomic.AtomicLong();
+
     private volatile RegexStorage regexStorage;
     private volatile RegexConfig regexConfig;
     private volatile OptionsRegexPanel optionsPanel;
@@ -217,6 +221,8 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
     @Override
     public void unload() {
         super.unload();
+        // Stop a bulk decode that runs now.
+        nextSessionGeneration();
         if (blazerPanel != null) {
             blazerPanel.cleanup();
         }
@@ -455,6 +461,44 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
                 }
             }
             store.add(message);
+        }
+    }
+
+    /** Returns a number that changes when the session changes or the add-on unloads. */
+    public long getSessionGeneration() {
+        return sessionGeneration.get();
+    }
+
+    private void nextSessionGeneration() {
+        BlazorMessageStore store = messageStore;
+        if (store == null) {
+            sessionGeneration.incrementAndGet();
+            return;
+        }
+        // The lock puts the change before or after a complete add.
+        synchronized (store) {
+            sessionGeneration.incrementAndGet();
+        }
+    }
+
+    /**
+     * Adds a message only when the session did not change.
+     *
+     * @param message the decoded message
+     * @param generation the value of {@link #getSessionGeneration()} at the start of the work
+     * @return false when the session changed, so the message was not added
+     */
+    public boolean addDecodedMessage(BlazorPackMessage message, long generation) {
+        BlazorMessageStore store = messageStore;
+        if (store == null) {
+            return false;
+        }
+        synchronized (store) {
+            if (generation != sessionGeneration.get()) {
+                return false;
+            }
+            addDecodedMessage(message);
+            return true;
         }
     }
 
@@ -730,6 +774,7 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
                 // A save keeps the session ID. A new or opened session has a different ID.
                 if (id != loadedSessionId) {
                     loadedSessionId = id;
+                    nextSessionGeneration();
                     store.discardPendingAlerts();
                     if (alertHelper != null) {
                         alertHelper.clearDedup();
@@ -744,7 +789,10 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
         }
 
         @Override
-        public void sessionAboutToChange(Session session) {}
+        public void sessionAboutToChange(Session session) {
+            // Stop a bulk decode before ZAP opens the other database.
+            nextSessionGeneration();
+        }
 
         @Override
         public void sessionScopeChanged(Session session) {}

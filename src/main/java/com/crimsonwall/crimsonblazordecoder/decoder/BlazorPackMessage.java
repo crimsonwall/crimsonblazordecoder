@@ -489,37 +489,91 @@ public class BlazorPackMessage {
         if (persistedJson != null) {
             return decodedPartOfPersistedJson();
         }
+        return decodedJsonOf(decodedData.keySet(), references);
+    }
+
+    private static final java.util.regex.Pattern BATCH_PREFIX =
+            java.util.regex.Pattern.compile("^msg[0-9]+_");
+
+    /** A top-level field of the saved data section. Nested fields have a larger indent. */
+    private static final java.util.regex.Pattern SAVED_FIELD =
+            java.util.regex.Pattern.compile("\n    \"(msg[0-9]+_)?");
+
+    /**
+     * Returns the decoded JSON in parts. Each message of a batched frame has its own part. The
+     * references have their own part. The regex rules give each part its own length limit.
+     *
+     * @return the parts, not empty
+     */
+    public List<String> toDecodedJsonParts() {
+        Map<String, List<String>> groups = new LinkedHashMap<>();
+        List<String> parts = new ArrayList<>();
+        if (persistedJson != null) {
+            String text = decodedPartOfPersistedJson();
+            int refs = text.indexOf("\n  \"references\": [");
+            String data = refs < 0 ? text : text.substring(0, refs);
+            java.util.regex.Matcher field = SAVED_FIELD.matcher(data);
+            String group = null;
+            int from = 0;
+            while (field.find()) {
+                if (group != null) {
+                    groups.computeIfAbsent(group, k -> new ArrayList<>())
+                            .add(data.substring(from, field.start()));
+                }
+                group = field.group(1) == null ? "" : field.group(1);
+                from = field.start();
+            }
+            if (group != null) {
+                groups.computeIfAbsent(group, k -> new ArrayList<>()).add(data.substring(from));
+            }
+            groups.values().forEach(fields -> parts.add(String.join("", fields)));
+            if (refs >= 0) {
+                parts.add(text.substring(refs));
+            }
+            if (parts.isEmpty()) {
+                parts.add(text);
+            }
+            return parts;
+        }
+        for (String key : decodedData.keySet()) {
+            java.util.regex.Matcher prefix = BATCH_PREFIX.matcher(key);
+            groups.computeIfAbsent(prefix.find() ? prefix.group() : "", k -> new ArrayList<>())
+                    .add(key);
+        }
+        groups.values().forEach(keys -> parts.add(decodedJsonOf(keys, List.of())));
+        if (!references.isEmpty() || parts.isEmpty()) {
+            parts.add(decodedJsonOf(List.of(), references));
+        }
+        return parts;
+    }
+
+    /** Builds the rule input JSON from the given data fields and references. */
+    private String decodedJsonOf(java.util.Collection<String> keys, List<String> refs) {
         StringBuilder json = new StringBuilder();
         json.append("{");
 
-        boolean hasDataFields = false;
-        if (!decodedData.isEmpty()) {
-            List<String> keys = new ArrayList<>(decodedData.keySet());
-            boolean first = true;
-            for (String key : keys) {
-                if (isRawKey(key)) {
-                    continue;
-                }
-                if (!first) {
-                    json.append(",");
-                }
-                first = false;
-                json.append("\n  \"").append(DecoderUtils.escapeJson(key)).append("\": ");
-                appendDecodedJsonValue(json, decodedData.get(key), 4);
+        boolean first = true;
+        for (String key : keys) {
+            if (isRawKey(key)) {
+                continue;
             }
-            hasDataFields = !first;
+            if (!first) {
+                json.append(",");
+            }
+            first = false;
+            json.append("\n  \"").append(DecoderUtils.escapeJson(key)).append("\": ");
+            appendDecodedJsonValue(json, decodedData.get(key), 4);
         }
+        boolean hasDataFields = !first;
 
-        if (!references.isEmpty()) {
+        if (!refs.isEmpty()) {
             if (hasDataFields) {
                 json.append(",");
             }
             json.append("\n  \"references\": [\n");
-            for (int i = 0; i < references.size(); i++) {
-                json.append("    \"")
-                        .append(DecoderUtils.escapeJson(references.get(i)))
-                        .append("\"");
-                if (i < references.size() - 1) {
+            for (int i = 0; i < refs.size(); i++) {
+                json.append("    \"").append(DecoderUtils.escapeJson(refs.get(i))).append("\"");
+                if (i < refs.size() - 1) {
                     json.append(",");
                 }
                 json.append("\n");

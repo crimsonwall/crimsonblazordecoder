@@ -46,7 +46,7 @@ public class MessagePackDecoder {
     private static final int MAX_COLLECTION_SIZE = 200000;
     private static final int MAX_STRING_LENGTH = 500000; // ~500 KB
     private static final int MAX_BINARY_LENGTH = 500000; // ~500 KB
-    private static final int MAX_TOP_LEVEL_VALUES = 100; // Max values in decodeAll
+    static final int MAX_TOP_LEVEL_VALUES = 100; // Max values in decodeAll
 
     // MessagePack format markers
     private static final int NIL = 0xc0;
@@ -221,13 +221,15 @@ public class MessagePackDecoder {
     }
 
     private Object decodeValue(ByteBuffer buffer, int depth) {
-        if (depth > MAX_DEPTH) {
-            LOGGER.warn("MessagePack decode exceeded max depth {}", MAX_DEPTH);
+        if (!buffer.hasRemaining()) {
             return null;
         }
 
-        if (!buffer.hasRemaining()) {
-            return null;
+        if (depth > MAX_DEPTH) {
+            // Skip the complete value, so that the values after it stay.
+            LOGGER.warn("MessagePack decode exceeded max depth {}", MAX_DEPTH);
+            skipValue(buffer);
+            return TRUNCATED_PREFIX + "depth]";
         }
 
         int b = buffer.get() & 0xFF;
@@ -390,6 +392,47 @@ public class MessagePackDecoder {
         buffer.position(buffer.position() + Math.min(length, buffer.remaining()));
     }
 
+    /** Moves past one complete value. It uses a counter, not recursion. */
+    private void skipValue(ByteBuffer buffer) {
+        long pending = 1;
+        while (pending > 0 && buffer.hasRemaining()) {
+            pending--;
+            int b = buffer.get() & 0xFF;
+            if ((b & 0xe0) == 0xa0) {
+                skip(buffer, b & 0x1f);
+            } else if ((b & 0xf0) == 0x90) {
+                pending += b & 0x0f;
+            } else if ((b & 0xf0) == 0x80) {
+                pending += 2L * (b & 0x0f);
+            } else {
+                switch (b) {
+                    case BIN8, STR8 -> skip(buffer, readUInt8(buffer));
+                    case BIN16, STR16 -> skip(buffer, readUInt16(buffer));
+                    case BIN32, STR32 -> skip(buffer, readUInt32(buffer));
+                    case EXT8 -> skip(buffer, readUInt8(buffer) + 1);
+                    case EXT16 -> skip(buffer, readUInt16(buffer) + 1);
+                    case EXT32 -> skip(buffer, readUInt32(buffer) + 1);
+                    case FIXEXT1 -> skip(buffer, 2);
+                    case FIXEXT2 -> skip(buffer, 3);
+                    case FIXEXT4 -> skip(buffer, 5);
+                    case FIXEXT8 -> skip(buffer, 9);
+                    case FIXEXT16 -> skip(buffer, 17);
+                    case UINT8, INT8 -> skip(buffer, 1);
+                    case UINT16, INT16 -> skip(buffer, 2);
+                    case UINT32, INT32, FLOAT32 -> skip(buffer, 4);
+                    case UINT64, INT64, FLOAT64 -> skip(buffer, 8);
+                    case ARRAY16 -> pending += readUInt16(buffer);
+                    case ARRAY32 -> pending += readUInt32(buffer);
+                    case MAP16 -> pending += 2L * readUInt16(buffer);
+                    case MAP32 -> pending += 2L * readUInt32(buffer);
+                    default -> {
+                        // Nil, boolean and fixint values have one byte.
+                    }
+                }
+            }
+        }
+    }
+
     private String decodeString(ByteBuffer buffer, int length) {
         if (length <= 0) {
             return "";
@@ -417,12 +460,10 @@ public class MessagePackDecoder {
     }
 
     private List<Object> decodeArray(ByteBuffer buffer, int size, int depth) {
-        if (size > MAX_COLLECTION_SIZE) {
-            LOGGER.warn("Array size {} exceeds max {}, truncating", size, MAX_COLLECTION_SIZE);
-            size = MAX_COLLECTION_SIZE;
-        }
-        List<Object> list = new ArrayList<>(Math.min(size, 64));
-        for (int i = 0; i < size; i++) {
+        int limit = Math.min(size, MAX_COLLECTION_SIZE);
+        List<Object> list = new ArrayList<>(Math.min(limit, 64));
+        int i = 0;
+        for (; i < limit; i++) {
             if (!buffer.hasRemaining()) {
                 break;
             }
@@ -433,16 +474,22 @@ public class MessagePackDecoder {
             }
             list.add(value == NULL_SENTINEL ? null : value);
         }
+        // Mark the missing items. The marker stops a resend of a cut packet.
+        if (i < size) {
+            LOGGER.warn("Array of {} items was cut to {}", size, i);
+            list.add(TRUNCATED_PREFIX + (size - i) + " items]");
+            for (long rest = i; rest < size && buffer.hasRemaining(); rest++) {
+                skipValue(buffer);
+            }
+        }
         return list;
     }
 
     private Map<String, Object> decodeMap(ByteBuffer buffer, int size, int depth) {
-        if (size > MAX_COLLECTION_SIZE) {
-            LOGGER.warn("Map size {} exceeds max {}, truncating", size, MAX_COLLECTION_SIZE);
-            size = MAX_COLLECTION_SIZE;
-        }
-        Map<String, Object> map = new LinkedHashMap<>(Math.min(size * 2, 128));
-        for (int i = 0; i < size; i++) {
+        int limit = Math.min(size, MAX_COLLECTION_SIZE);
+        Map<String, Object> map = new LinkedHashMap<>(Math.min(limit * 2, 128));
+        int i = 0;
+        for (; i < limit; i++) {
             if (!buffer.hasRemaining()) {
                 break;
             }
@@ -458,6 +505,14 @@ public class MessagePackDecoder {
                 map.put((String) key, value);
             } else if (key != null) {
                 map.put(key.toString(), value);
+            }
+        }
+        // Mark the missing entries. The marker stops a resend of a cut packet.
+        if (i < size) {
+            LOGGER.warn("Map of {} entries was cut to {}", size, i);
+            map.put("crimson-truncated", TRUNCATED_PREFIX + (size - i) + " entries]");
+            for (long rest = 2L * i; rest < 2L * size && buffer.hasRemaining(); rest++) {
+                skipValue(buffer);
             }
         }
         return map;

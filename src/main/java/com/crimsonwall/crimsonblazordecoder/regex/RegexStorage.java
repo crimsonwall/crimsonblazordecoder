@@ -18,6 +18,9 @@
 package com.crimsonwall.crimsonblazordecoder.regex;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.commons.configuration.ConfigurationException;
@@ -41,6 +44,9 @@ public class RegexStorage {
 
     private final File configFile;
 
+    /** True when the file exists but the last load could not read it. */
+    private boolean loadFailed;
+
     /**
      * Constructs a new {@code RegexStorage} whose configuration file resides in the
      * ZAP home directory under {@code crimsonblazordecoder/regex-rules.xml}.
@@ -55,9 +61,15 @@ public class RegexStorage {
         return configFile.exists();
     }
 
+    /** Returns true when the last load could not read the rules file. */
+    boolean loadFailed() {
+        return loadFailed;
+    }
+
     /** Load all saved regex entries from disk. Returns an empty list if none exist. */
     public List<RegexEntry> load() {
         List<RegexEntry> entries = new ArrayList<>();
+        loadFailed = false;
         if (!configFile.exists()) {
             return entries;
         }
@@ -76,7 +88,8 @@ public class RegexStorage {
                 entries.add(new RegexEntry(name, pattern, activeC2S, activeS2C,
                         raiseAlert, alertRisk, alertConfidence));
             }
-        } catch (ConfigurationException e) {
+        } catch (ConfigurationException | RuntimeException e) {
+            loadFailed = true;
             LOGGER.warn("Failed to load regex rules from {}", configFile.getAbsolutePath(), e);
         }
         return entries;
@@ -163,6 +176,19 @@ public class RegexStorage {
     public void save(List<RegexEntry> entries) {
         try {
             configFile.getParentFile().mkdirs();
+            // Keep a copy of a damaged file before the first write. The user can repair it.
+            if (loadFailed) {
+                try {
+                    Files.copy(
+                            configFile.toPath(),
+                            new File(configFile.getPath() + ".bak").toPath(),
+                            StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException e) {
+                    LOGGER.error("Failed to copy the damaged rules file. It is not changed.", e);
+                    return;
+                }
+                loadFailed = false;
+            }
             ZapXmlConfiguration config = new ZapXmlConfiguration();
             config.setRootElementName(ROOT_KEY);
 

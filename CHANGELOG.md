@@ -7,6 +7,16 @@ All notable changes to this add-on will be documented in this file.
 ### Fixed
 
 - An invocation that has an invocation ID shows the correct method name. StartCircuit is typed correctly.
+- Pings no longer hide later messages of a frame. Skipped messages are marked and logged.
+- Brackets in a string no longer stop the parse of a text record. The rules read rejected records.
+- Cut depth, arrays and maps show a truncation marker. A cut message cannot be sent.
+- A table change keeps your text in the Modify and Notes tabs.
+- The table removes all old rows after a session load.
+- Queued regex checks of removed messages have a memory limit.
+- A JSON Ping is no longer the main message of a batch.
+- Each message of a batch has its own 5,000 character regex limit.
+- "Decode All" stops when the session changes. It does not add removed frames again.
+- Deleted regex rules stay deleted. A damaged rules file gets a `.bak` copy before a save.
 
 ## [2.0.1] - 2026-12-30
 

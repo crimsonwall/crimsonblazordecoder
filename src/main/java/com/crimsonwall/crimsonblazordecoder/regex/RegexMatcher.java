@@ -29,7 +29,7 @@ import org.apache.logging.log4j.Logger;
 /** Matches decoded messages against the active regex rules. This class has no UI code. */
 public final class RegexMatcher {
 
-    /** The maximum number of characters that a rule reads from one message. */
+    /** The maximum number of characters that a rule reads from one message of a frame. */
     public static final int MAX_REGEX_INPUT = 5000;
 
     private static final Logger LOGGER = LogManager.getLogger(RegexMatcher.class);
@@ -39,18 +39,24 @@ public final class RegexMatcher {
 
     private RegexMatcher() {}
 
+    /** A rule stops after this number of failed parts. This limits the time for one frame. */
+    private static final int MAX_FAILED_PARTS = 3;
+
     /**
-     * Returns the text of a message that the rules can read.
+     * Returns the texts of a message that the rules can read. A batched frame has one text for
+     * each message.
      *
      * @param message the decoded message
-     * @return the decoded data, cut to {@link #MAX_REGEX_INPUT} characters
+     * @return the decoded data, each text cut to {@link #MAX_REGEX_INPUT} characters
      */
-    public static String matchInput(BlazorPackMessage message) {
-        String json = message.toDecodedJson();
-        if (json == null) {
-            return "";
-        }
-        return json.length() > MAX_REGEX_INPUT ? json.substring(0, MAX_REGEX_INPUT) : json;
+    public static List<String> matchInputs(BlazorPackMessage message) {
+        return message.toDecodedJsonParts().stream()
+                .map(
+                        part ->
+                                part.length() > MAX_REGEX_INPUT
+                                        ? part.substring(0, MAX_REGEX_INPUT)
+                                        : part)
+                .toList();
     }
 
     /**
@@ -62,38 +68,56 @@ public final class RegexMatcher {
      */
     public static Set<String> findMatches(BlazorPackMessage message, RegexConfig config) {
         Set<String> matched = new LinkedHashSet<>();
-        String input = matchInput(message);
-        if (input.isEmpty()) {
-            return matched;
-        }
 
         // The message direction selects the rule list.
         List<RegexEntry> entries =
                 message.isOutgoing()
                         ? config.getActiveC2SEntries()
                         : config.getActiveS2CEntries();
+        if (entries.isEmpty()) {
+            return matched;
+        }
+        List<String> inputs = matchInputs(message);
 
         for (RegexEntry entry : entries) {
             Pattern p = entry.getCompiledPattern();
-            if (p == null) {
-                continue;
-            }
-            try {
-                CharSequence bounded =
-                        new BoundedCharSequence(
-                                input, BoundedCharSequence.limitFor(input.length()));
-                if (p.matcher(bounded).find()) {
-                    matched.add(entry.getName());
-                }
-            } catch (RuntimeException | StackOverflowError e) {
-                // The pattern is too expensive for this input. Skip it and tell the user once.
-                if (REPORTED.add(entry.getName())) {
-                    LOGGER.warn(
-                            "Regex rule '{}' is too slow for a message. It was skipped.",
-                            entry.getName());
-                }
+            if (p != null && find(p, entry.getName(), inputs) != null) {
+                matched.add(entry.getName());
             }
         }
         return matched;
+    }
+
+    /**
+     * Finds the first match of a pattern in the texts.
+     *
+     * @param pattern the compiled rule
+     * @param ruleName the rule name for the log
+     * @param inputs the texts from {@link #matchInputs}
+     * @return the matched text, or null
+     */
+    public static String find(Pattern pattern, String ruleName, List<String> inputs) {
+        int failed = 0;
+        for (String input : inputs) {
+            try {
+                java.util.regex.Matcher matcher =
+                        pattern.matcher(
+                                new BoundedCharSequence(
+                                        input, BoundedCharSequence.limitFor(input.length())));
+                if (matcher.find()) {
+                    return matcher.group();
+                }
+            } catch (RuntimeException | StackOverflowError e) {
+                // The pattern is too expensive for this input. Skip it and tell the user once.
+                if (REPORTED.add(ruleName)) {
+                    LOGGER.warn(
+                            "Regex rule '{}' is too slow for a message. It was skipped.", ruleName);
+                }
+                if (++failed >= MAX_FAILED_PARTS) {
+                    return null;
+                }
+            }
+        }
+        return null;
     }
 }

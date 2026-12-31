@@ -101,18 +101,59 @@ public class BlazorPackDecoder {
         }
     }
 
-    /** Returns the last message that is not a ping. It gives the table its type and method. */
-    private static int primaryIndex(List<BlazorPackMessage> parsed) {
-        for (int i = parsed.size() - 1; i >= 0; i--) {
-            Map<String, Object> data = parsed.get(i).getDecodedData();
-            boolean ping =
-                    "Ping".equals(data.get("signalRType"))
-                            || Boolean.TRUE.equals(data.get("ping"));
-            if (!ping) {
+    /** The field that holds the text of a record that the parser rejected. */
+    private static final String REJECTED_FIELD = "rejectedRecord";
+
+    /** The field that tells the user and the rules that some messages were not checked. */
+    private static final String NOT_CHECKED_FIELD = "crimsonNotChecked";
+
+    /** True after the first warning about skipped messages. This stops repeated warnings. */
+    private boolean skipReported;
+
+    /** One message of a frame and its position in the frame. */
+    private record Part(int index, BlazorPackMessage message) {}
+
+    /** Returns true for a SignalR ping. A ping holds no data. */
+    private static boolean isPing(BlazorPackMessage message) {
+        Map<String, Object> data = message.getDecodedData();
+        Object type = data.get("signalRType");
+        return "Ping".equals(type)
+                || Integer.valueOf(6).equals(type)
+                || Boolean.TRUE.equals(data.get("ping"));
+    }
+
+    /**
+     * Returns the message that gives the table its type and method. It is the last message that is
+     * not a ping and not a rejected record. Else it is the last message.
+     */
+    private static int primaryIndex(List<Part> parts) {
+        for (int i = parts.size() - 1; i >= 0; i--) {
+            BlazorPackMessage one = parts.get(i).message();
+            if (!isPing(one) && !one.getDecodedData().containsKey(REJECTED_FIELD)) {
                 return i;
             }
         }
-        return parsed.size() - 1;
+        return parts.size() - 1;
+    }
+
+    /** Copies the selected messages of a frame into one result. */
+    private void combine(List<Part> parts, int skipped, BlazorPackMessage result) {
+        int main = primaryIndex(parts);
+        copyFields(parts.get(main).message(), result, "");
+        for (int i = 0; i < parts.size(); i++) {
+            if (i != main) {
+                copyFields(parts.get(i).message(), result, "msg" + parts.get(i).index() + "_");
+            }
+        }
+        if (skipped > 0) {
+            result.addDecodedField(NOT_CHECKED_FIELD, skipped + " messages were not checked");
+            if (!skipReported) {
+                skipReported = true;
+                LOGGER.warn("A frame holds too many messages. {} were not checked.", skipped);
+            } else {
+                LOGGER.debug("{} messages of a frame were not checked", skipped);
+            }
+        }
     }
 
     /** Adds the fields of one parsed message. The prefix keeps the fields of each one apart. */
@@ -151,44 +192,66 @@ public class BlazorPackDecoder {
 
         // Split by record separator if present
         String[] records = text.split(TEXT_RECORD_SEPARATOR);
-        List<BlazorPackMessage> parsed = new ArrayList<>();
+        List<Part> parts = new ArrayList<>();
+        // The last message above the limit. The parser always keeps it.
+        Part last = null;
+        Part ping = null;
+        int skipped = 0;
+        int index = 0;
         for (String record : records) {
             if (record.isEmpty()) {
                 continue;
             }
 
             // Parse each record into its own message, so that no record hides another one.
-            try {
-                JSONObject json = parseObject(record);
-                BlazorPackMessage one = new BlazorPackMessage();
-                parseSignalRMessage(json, one);
-                if (parsed.size() < MAX_BATCHED_MESSAGES) {
-                    parsed.add(one);
+            Part part = new Part(index++, parseRecord(record));
+            if (isPing(part.message())) {
+                // Pings do not count against the limit.
+                ping = part;
+            } else if (parts.size() < MAX_BATCHED_MESSAGES - 1) {
+                parts.add(part);
+            } else {
+                if (last != null) {
+                    skipped++;
                 }
-            } catch (Exception e) {
-                // Record is not valid JSON - will mark as UNKNOWN below
+                last = part;
             }
         }
-        boolean atLeastOneParsed = !parsed.isEmpty();
-        if (atLeastOneParsed) {
-            int main = primaryIndex(parsed);
-            copyFields(parsed.get(main), message, "");
-            for (int i = 0; i < parsed.size(); i++) {
-                if (i != main) {
-                    copyFields(parsed.get(i), message, "msg" + i + "_");
-                }
-            }
+        if (last != null) {
+            parts.add(last);
+        }
+        // A frame that holds only pings keeps one ping.
+        if (parts.isEmpty() && ping != null) {
+            parts.add(ping);
+        }
+        if (parts.isEmpty()) {
+            message.setMessageType(BlazorPackMessageType.UNKNOWN);
+        } else {
+            combine(parts, skipped, message);
         }
 
         // Always store the full raw payload (may contain multiple records)
         message.setRawPayload(text);
 
-        // If no records parsed as valid JSON, mark as UNKNOWN
-        if (!atLeastOneParsed) {
-            message.setMessageType(BlazorPackMessageType.UNKNOWN);
-        }
-
         return message;
+    }
+
+    /**
+     * Parses one text record. A rejected record keeps its text in the decoded data, so that the
+     * rules can read it.
+     */
+    private BlazorPackMessage parseRecord(String record) {
+        try {
+            BlazorPackMessage one = new BlazorPackMessage();
+            parseSignalRMessage(parseObject(record), one);
+            return one;
+        } catch (Exception | StackOverflowError e) {
+            LOGGER.debug("Rejected a text record: {}", e.toString());
+            BlazorPackMessage one = new BlazorPackMessage();
+            one.setMessageType(BlazorPackMessageType.UNKNOWN);
+            one.addDecodedField(REJECTED_FIELD, record);
+            return one;
+        }
     }
 
     /**
@@ -213,6 +276,12 @@ public class BlazorPackDecoder {
                 "Decoding binary message, first byte: 0x{}",
                 Integer.toHexString(payload[0] & 0xFF));
 
+        // A Ping starts with the length 2, which is also a format marker. Read such a frame as
+        // length-prefixed hub messages, or the Pings hide the messages after them.
+        if (firstByte == TEXT_MESSAGE_FORMAT && startsWithPing(payload)) {
+            return decodeMessagePackMessage(payload);
+        }
+
         // Check if this is a SignalR binary format message (starts with 0x01 or 0x02).
         // NOTE: 0x01 and 0x02 are also valid VarInt length prefixes (values 1 and 2) used in
         // Blazor Pack format. Try SignalR first, fall back to Blazor Pack if it fails.
@@ -227,6 +296,14 @@ public class BlazorPackDecoder {
 
         // Otherwise, try to decode as raw MessagePack (Blazor Pack format)
         return decodeMessagePackMessage(payload);
+    }
+
+    /** Returns true when the frame starts with the MessagePack Ping: length 2, list [6]. */
+    private static boolean startsWithPing(byte[] payload) {
+        return payload.length >= 3
+                && payload[0] == 2
+                && (payload[1] & 0xFF) == 0x91
+                && payload[2] == 6;
     }
 
     /** Decode a SignalR binary format message. */
@@ -294,8 +371,9 @@ public class BlazorPackDecoder {
             try {
                 JSONObject json = parseObject(jsonStr);
                 parseSignalRMessage(json, message);
-            } catch (Exception e) {
-                // Not valid JSON, store as base64
+            } catch (Exception | StackOverflowError e) {
+                // Not valid JSON, store as base64. The rules read the text.
+                message.addDecodedField(REJECTED_FIELD, jsonStr);
                 message.setRawPayload(Base64.getEncoder().encodeToString(data));
                 message.setMessageType(BlazorPackMessageType.UNKNOWN);
             }
@@ -400,21 +478,31 @@ public class BlazorPackDecoder {
 
             if (!hubMessages.isEmpty()) {
                 // Check every message in the frame. The regex rules read the fields of all.
-                List<BlazorPackMessage> parsed = new ArrayList<>();
-                for (List<Object> hubMessage :
-                        hubMessages.subList(
-                                0, Math.min(hubMessages.size(), MAX_BATCHED_MESSAGES))) {
-                    BlazorPackMessage one = new BlazorPackMessage();
-                    parseMessagePackList(hubMessage, one);
-                    parsed.add(one);
-                }
-                int main = primaryIndex(parsed);
-                copyFields(parsed.get(main), message, "");
-                for (int i = 0; i < parsed.size(); i++) {
-                    if (i != main) {
-                        copyFields(parsed.get(i), message, "msg" + i + "_");
+                List<Integer> selected = new ArrayList<>();
+                for (int i = 0; i < hubMessages.size(); i++) {
+                    // Pings do not count against the limit.
+                    if (!isPingList(hubMessages.get(i))) {
+                        selected.add(i);
                     }
                 }
+                int skipped = Math.max(0, selected.size() - MAX_BATCHED_MESSAGES);
+                if (skipped > 0) {
+                    // Keep the first messages and always the last one.
+                    int lastIndex = selected.get(selected.size() - 1);
+                    selected = new ArrayList<>(selected.subList(0, MAX_BATCHED_MESSAGES - 1));
+                    selected.add(lastIndex);
+                }
+                // A frame that holds only pings keeps one ping.
+                if (selected.isEmpty()) {
+                    selected.add(hubMessages.size() - 1);
+                }
+                List<Part> parts = new ArrayList<>();
+                for (int i : selected) {
+                    BlazorPackMessage one = new BlazorPackMessage();
+                    parseMessagePackList(hubMessages.get(i), one);
+                    parts.add(new Part(i, one));
+                }
+                combine(parts, skipped, message);
             } else if (decoded instanceof Map) {
                 @SuppressWarnings("unchecked")
                 Map<String, Object> map = (Map<String, Object>) decoded;
@@ -423,7 +511,6 @@ public class BlazorPackDecoder {
                 message.addDecodedField("value", decoded);
                 message.setMessageType(BlazorPackMessageType.UNKNOWN);
             }
-
 
         } catch (Exception e) {
             LOGGER.error("Error decoding MessagePack message: {}", e.getMessage(), e);
@@ -434,6 +521,11 @@ public class BlazorPackDecoder {
         }
 
         return message;
+    }
+
+    /** Returns true for a MessagePack ping: a list that starts with the type 6. */
+    private static boolean isPingList(List<Object> list) {
+        return !list.isEmpty() && list.get(0) instanceof Number type && type.intValue() == 6;
     }
 
     /**
@@ -576,6 +668,11 @@ public class BlazorPackDecoder {
                         "prefixExtensionType",
                         String.valueOf(prefixMap.get("$ext")));
             }
+        }
+
+        // The decoder stopped at its value limit. Mark the cut, so that resend refuses it.
+        if (!hubMessages.isEmpty() && allValues.size() >= MessagePackDecoder.MAX_TOP_LEVEL_VALUES) {
+            hubMessages.add(List.of(0, MessagePackDecoder.TRUNCATED_PREFIX + "values]"));
         }
 
         return hubMessages;

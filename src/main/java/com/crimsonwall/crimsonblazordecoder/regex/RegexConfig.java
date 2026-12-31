@@ -51,16 +51,16 @@ public class RegexConfig {
     public RegexConfig() {}
 
     /**
-     * Loads config from disk. Falls back to defaults if no file exists.
+     * Loads config from disk. It uses the defaults when no file exists. A file that holds no rules
+     * gives no rules. A file that cannot be read gives the defaults in memory only.
      */
     public synchronized void load() {
         entries = storage.load();
-        if (entries.isEmpty()) {
+        if (!storage.exists()) {
             entries = RegexStorage.createDefaults();
-            // Do not write over a file that exists. The user can repair it.
-            if (!storage.exists()) {
-                storage.save(entries);
-            }
+            storage.save(entries);
+        } else if (storage.loadFailed()) {
+            entries = RegexStorage.createDefaults();
         }
         cachedActiveC2SEntries = null;
         cachedActiveS2CEntries = null;

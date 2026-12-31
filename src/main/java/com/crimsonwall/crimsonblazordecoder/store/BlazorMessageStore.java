@@ -18,9 +18,12 @@
 package com.crimsonwall.crimsonblazordecoder.store;
 
 import com.crimsonwall.crimsonblazordecoder.decoder.BlazorPackMessage;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -50,6 +53,9 @@ public class BlazorMessageStore {
     public static final long MAX_BYTES = 200L * 1024 * 1024;
 
     private static final Logger LOGGER = LogManager.getLogger(BlazorMessageStore.class);
+
+    /** Queued checks of removed messages can use the byte limit divided by this number. */
+    private static final int ORPHAN_SHARE = 4;
 
     /** How long {@link #shutdown()} waits for the worker thread. */
     private static final long SHUTDOWN_WAIT_MS = 2000;
@@ -88,6 +94,18 @@ public class BlazorMessageStore {
     private long totalBytes;
 
     private final long maxBytes;
+
+    /** The queued check of each new message. Guarded by {@code this}. */
+    private final Map<BlazorPackMessage, CheckTask> pending = new IdentityHashMap<>();
+
+    /** Queued checks of messages that the store removed, oldest first. Guarded by {@code this}. */
+    private final Deque<CheckTask> orphans = new ArrayDeque<>();
+
+    /** The size of the messages that only queued checks keep. Guarded by {@code this}. */
+    private long orphanBytes;
+
+    /** The newest time of a message that left because of a limit. Guarded by {@code this}. */
+    private long removedUpTo = Long.MIN_VALUE;
 
     /** Guarded by {@code this}. */
     private Listener listener;
@@ -146,7 +164,8 @@ public class BlazorMessageStore {
                 return;
             }
             for (Runnable queued : executor.getQueue()) {
-                if (queued instanceof CheckTask && executor.getQueue().remove(queued)) {
+                if (queued instanceof CheckTask check && executor.getQueue().remove(queued)) {
+                    finish(check);
                     if (!dropReported) {
                         dropReported = true;
                         LOGGER.warn("Regex queue is full. Some old messages get no regex check.");
@@ -180,7 +199,61 @@ public class BlazorMessageStore {
         messages.add(message);
         account(message);
         trimToByteLimit();
-        worker.execute(new CheckTask(message, viewGeneration, alertGeneration));
+        CheckTask task = new CheckTask(message, viewGeneration, alertGeneration);
+        pending.put(message, task);
+        worker.execute(task);
+    }
+
+    /**
+     * Records that the store no longer holds a message. Its queued check still keeps it in memory.
+     * The store drops the oldest of these checks when they use too much memory.
+     */
+    private void release(BlazorPackMessage message, long size) {
+        CheckTask task = pending.get(message);
+        if (task == null || task.orphanSize > 0) {
+            return;
+        }
+        task.orphanSize = size;
+        orphanBytes += size;
+        orphans.add(task);
+        while (orphanBytes > maxBytes / ORPHAN_SHARE && !orphans.isEmpty()) {
+            CheckTask oldest = orphans.poll();
+            // A check that runs now is not in the queue. It releases its size when it ends.
+            if (worker.getQueue().remove(oldest)) {
+                finish(oldest);
+                if (!dropReported) {
+                    dropReported = true;
+                    LOGGER.warn("Regex queue is too large. Some old messages get no regex check.");
+                }
+            }
+        }
+    }
+
+    /** Removes the records of a check that ran or that the store dropped. */
+    private synchronized void finish(CheckTask task) {
+        if (pending.get(task.message) == task) {
+            pending.remove(task.message);
+        }
+        if (task.orphanSize > 0) {
+            orphanBytes -= task.orphanSize;
+            task.orphanSize = 0;
+            orphans.remove(task);
+        }
+    }
+
+    /** Returns the number of queued tasks. Tests use this method. */
+    int queuedTasks() {
+        return worker.getQueue().size();
+    }
+
+    /**
+     * Returns the newest time of the messages that left the store because of a limit. Bulk decode
+     * does not add frames up to this time again.
+     *
+     * @return the time, or {@link Long#MIN_VALUE}
+     */
+    public synchronized long getRemovedUpTo() {
+        return removedUpTo;
     }
 
     private void account(BlazorPackMessage message) {
@@ -209,6 +282,8 @@ public class BlazorMessageStore {
         for (BlazorPackMessage message : removed) {
             Long size = sizes.remove(message);
             totalBytes -= size == null ? 0 : size;
+            removedUpTo = Math.max(removedUpTo, message.getTimestamp());
+            release(message, size == null ? 0 : size);
         }
         if (listener != null) {
             listener.messagesRemoved(removed);
@@ -243,9 +318,17 @@ public class BlazorMessageStore {
             return;
         }
 
+        Set<BlazorPackMessage> kept = Collections.newSetFromMap(new IdentityHashMap<>());
+        kept.addAll(next);
+        releaseAll(kept);
         messages.clear();
         sizes.clear();
         totalBytes = 0;
+        removedUpTo = Long.MIN_VALUE;
+        // The database removes old rows near the limit. Do not add those frames again.
+        if (saved.size() >= MAX_MESSAGES - MAX_MESSAGES / 10) {
+            removedUpTo = next.get(0).getTimestamp() - 1;
+        }
         for (BlazorPackMessage message : next) {
             messages.add(message);
             account(message);
@@ -270,12 +353,23 @@ public class BlazorMessageStore {
 
     /** Removes all messages from memory. Queued messages still raise their alerts. */
     public synchronized void clear() {
+        releaseAll(Collections.emptySet());
+        removedUpTo = Long.MIN_VALUE;
         messages.clear();
         sizes.clear();
         totalBytes = 0;
         viewGeneration++;
         if (listener != null) {
             listener.messagesCleared();
+        }
+    }
+
+    /** Releases each message that does not stay in the store. */
+    private void releaseAll(Set<BlazorPackMessage> kept) {
+        for (BlazorPackMessage message : messages) {
+            if (!kept.contains(message)) {
+                release(message, sizes.get(message));
+            }
         }
     }
 
@@ -368,6 +462,9 @@ public class BlazorMessageStore {
         private final long view;
         private final long alerts;
 
+        /** The counted size after the store removed the message. Guarded by the store. */
+        private long orphanSize;
+
         CheckTask(BlazorPackMessage message, long view, long alerts) {
             this.message = message;
             this.view = view;
@@ -384,6 +481,7 @@ public class BlazorMessageStore {
                         && sizes.containsKey(message)) {
                     listener.messageAdded(message, matches);
                 }
+                finish(this);
             }
             // Raise alerts without the lock. ZAP can wait for the UI thread here.
             if (!matches.isEmpty() && alerts == alertGeneration) {
@@ -414,7 +512,16 @@ public class BlazorMessageStore {
             }
             synchronized (BlazorMessageStore.this) {
                 if (listener != null && view == viewGeneration) {
-                    listener.messagesReplaced(loaded, matches);
+                    // Drop messages that the store removed during the check.
+                    List<BlazorPackMessage> present = new ArrayList<>(loaded.size());
+                    List<Set<String>> presentMatches = new ArrayList<>(loaded.size());
+                    for (int i = 0; i < loaded.size(); i++) {
+                        if (sizes.containsKey(loaded.get(i))) {
+                            present.add(loaded.get(i));
+                            presentMatches.add(matches.get(i));
+                        }
+                    }
+                    listener.messagesReplaced(present, presentMatches);
                 }
             }
         }

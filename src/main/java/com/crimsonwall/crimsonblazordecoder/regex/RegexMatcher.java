@@ -22,6 +22,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -30,7 +31,16 @@ import org.apache.logging.log4j.Logger;
 public final class RegexMatcher {
 
     /** The maximum number of characters that a rule reads from one message of a frame. */
-    public static final int MAX_REGEX_INPUT = 5000;
+    public static final int MAX_REGEX_INPUT = BlazorPackMessage.MAX_RULE_PART;
+
+    /** The start of the result name for a rule that did not check all of a frame. */
+    public static final String NOT_CHECKED_PREFIX = "Not checked completely: ";
+
+    /** The character reads that one rule can use for one frame. */
+    static final long RULE_READ_BUDGET = 300_000_000L;
+
+    /** The time that all rules can use for one frame. */
+    private static final long FRAME_NANOS = TimeUnit.SECONDS.toNanos(10);
 
     private static final Logger LOGGER = LogManager.getLogger(RegexMatcher.class);
 
@@ -39,23 +49,19 @@ public final class RegexMatcher {
 
     private RegexMatcher() {}
 
-    /** A rule stops after this number of failed parts. This limits the time for one frame. */
-    private static final int MAX_FAILED_PARTS = 3;
+    /** The result of one rule. The match is null when there is none. */
+    private record Result(String match, boolean complete) {}
 
     /**
      * Returns the texts of a message that the rules can read. A batched frame has one text for
-     * each message.
+     * each message. The shortest text comes first, so that long texts cannot use the budget first.
      *
      * @param message the decoded message
-     * @return the decoded data, each text cut to {@link #MAX_REGEX_INPUT} characters
+     * @return the texts, within the limits of the message and the frame
      */
     public static List<String> matchInputs(BlazorPackMessage message) {
-        return message.toDecodedJsonParts().stream()
-                .map(
-                        part ->
-                                part.length() > MAX_REGEX_INPUT
-                                        ? part.substring(0, MAX_REGEX_INPUT)
-                                        : part)
+        return message.ruleInput().texts().stream()
+                .sorted(java.util.Comparator.comparingInt(String::length))
                 .toList();
     }
 
@@ -64,7 +70,8 @@ public final class RegexMatcher {
      *
      * @param message the decoded message
      * @param config the regex rules
-     * @return the names of the matching rules, or an empty set
+     * @return the names of the matching rules. A rule that could not check all of the message
+     *     has the {@link #NOT_CHECKED_PREFIX}.
      */
     public static Set<String> findMatches(BlazorPackMessage message, RegexConfig config) {
         Set<String> matched = new LinkedHashSet<>();
@@ -78,11 +85,18 @@ public final class RegexMatcher {
             return matched;
         }
         List<String> inputs = matchInputs(message);
+        long deadline = System.nanoTime() + FRAME_NANOS;
 
         for (RegexEntry entry : entries) {
             Pattern p = entry.getCompiledPattern();
-            if (p != null && find(p, entry.getName(), inputs) != null) {
+            if (p == null) {
+                continue;
+            }
+            Result result = search(p, entry.getName(), inputs, deadline);
+            if (result.match() != null) {
                 matched.add(entry.getName());
+            } else if (!result.complete()) {
+                matched.add(NOT_CHECKED_PREFIX + entry.getName());
             }
         }
         return matched;
@@ -97,27 +111,35 @@ public final class RegexMatcher {
      * @return the matched text, or null
      */
     public static String find(Pattern pattern, String ruleName, List<String> inputs) {
-        int failed = 0;
+        return search(pattern, ruleName, inputs, System.nanoTime() + FRAME_NANOS).match();
+    }
+
+    /** Runs one rule within its read budget and the time limit of the frame. */
+    private static Result search(
+            Pattern pattern, String ruleName, List<String> inputs, long deadline) {
+        long budget = RULE_READ_BUDGET;
+        boolean complete = true;
         for (String input : inputs) {
+            if (budget <= 0 || System.nanoTime() - deadline > 0) {
+                return new Result(null, false);
+            }
+            int limit = (int) Math.min(budget, BoundedCharSequence.limitFor(input.length()));
+            BoundedCharSequence bounded = new BoundedCharSequence(input, limit);
             try {
-                java.util.regex.Matcher matcher =
-                        pattern.matcher(
-                                new BoundedCharSequence(
-                                        input, BoundedCharSequence.limitFor(input.length())));
+                java.util.regex.Matcher matcher = pattern.matcher(bounded);
                 if (matcher.find()) {
-                    return matcher.group();
+                    return new Result(matcher.group(), complete);
                 }
             } catch (RuntimeException | StackOverflowError e) {
                 // The pattern is too expensive for this input. Skip it and tell the user once.
+                complete = false;
                 if (REPORTED.add(ruleName)) {
                     LOGGER.warn(
                             "Regex rule '{}' is too slow for a message. It was skipped.", ruleName);
                 }
-                if (++failed >= MAX_FAILED_PARTS) {
-                    return null;
-                }
             }
+            budget -= bounded.reads();
         }
-        return null;
+        return new Result(null, complete);
     }
 }

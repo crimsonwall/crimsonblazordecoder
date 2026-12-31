@@ -23,11 +23,9 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import net.sf.json.JSONArray;
-import net.sf.json.JSONObject;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -61,6 +59,8 @@ public class BlazorPackDecoder {
     private static final int MAX_VARINT_BYTES = 5; // 5 bytes max for a valid VarInt
     private static final int MAX_TRY_DECODE_SIZE = 4096; // Max bytes for tryDecodeAsString
     private static final int MAX_BATCHED_MESSAGES = 500;
+    /** The number of hub messages that the raw payload of one frame can keep. */
+    private static final int MAX_KEPT_MESSAGES = 5000;
     private static final int MAX_LIST_ELEMENTS = 500; // Max elements to process in addListElements
 
     // Blazor-specific identifiers
@@ -87,13 +87,23 @@ public class BlazorPackDecoder {
         }
 
         try {
+            FrameBudget budget = new FrameBudget();
             BlazorPackMessage result;
             if (isTextMessage) {
-                result = decodeTextMessage(payload);
+                result = decodeTextMessage(payload, budget);
             } else {
-                result = decodeBinaryMessage(payload);
+                result = decodeBinaryMessage(payload, budget);
             }
 
+            if (result != null) {
+                // Tell the user about each part that the rules cannot read.
+                if (budget.isCut()) {
+                    result.noteNotChecked("some values were too large or too many");
+                }
+                if (result.ruleInput().cut()) {
+                    result.noteNotChecked("the rules read only the start of long data");
+                }
+            }
             return result;
         } catch (Exception | StackOverflowError e) {
             LOGGER.debug("Failed to decode Blazor Pack message: {}", e.toString());
@@ -104,22 +114,31 @@ public class BlazorPackDecoder {
     /** The field that holds the text of a record that the parser rejected. */
     private static final String REJECTED_FIELD = "rejectedRecord";
 
-    /** The field that tells the user and the rules that some messages were not checked. */
-    private static final String NOT_CHECKED_FIELD = "crimsonNotChecked";
-
     /** True after the first warning about skipped messages. This stops repeated warnings. */
     private boolean skipReported;
 
     /** One message of a frame and its position in the frame. */
     private record Part(int index, BlazorPackMessage message) {}
 
-    /** Returns true for a SignalR ping. A ping holds no data. */
+    /** Returns true for a SignalR ping that holds no data. A ping with more fields is not one. */
     private static boolean isPing(BlazorPackMessage message) {
-        Map<String, Object> data = message.getDecodedData();
-        Object type = data.get("signalRType");
-        return "Ping".equals(type)
-                || Integer.valueOf(6).equals(type)
-                || Boolean.TRUE.equals(data.get("ping"));
+        boolean ping = false;
+        for (Map.Entry<String, Object> field : message.getDecodedData().entrySet()) {
+            Object value = field.getValue();
+            boolean six = value instanceof Number number && number.intValue() == 6;
+            boolean marker =
+                    switch (field.getKey()) {
+                        case "signalRType" -> six || "Ping".equals(value);
+                        case "type" -> six;
+                        case "ping" -> Boolean.TRUE.equals(value);
+                        default -> false;
+                    };
+            if (!marker) {
+                return false;
+            }
+            ping = true;
+        }
+        return ping;
     }
 
     /**
@@ -146,7 +165,7 @@ public class BlazorPackDecoder {
             }
         }
         if (skipped > 0) {
-            result.addDecodedField(NOT_CHECKED_FIELD, skipped + " messages were not checked");
+            result.noteNotChecked(skipped + " messages were not checked");
             if (!skipReported) {
                 skipReported = true;
                 LOGGER.warn("A frame holds too many messages. {} were not checked.", skipped);
@@ -159,23 +178,16 @@ public class BlazorPackDecoder {
     /** Adds the fields of one parsed message. The prefix keeps the fields of each one apart. */
     private static void copyFields(
             BlazorPackMessage from, BlazorPackMessage to, String prefix) {
-        from.getDecodedData().forEach((key, value) -> to.addDecodedField(prefix + key, value));
+        // A field name from the server must not replace another field.
+        from.getDecodedData().forEach((key, value) -> to.addUniqueField(prefix + key, value));
         from.getReferences().forEach(to::addReference);
         if (prefix.isEmpty()) {
             to.setMessageType(from.getMessageType());
             to.setMethod(from.getMethod());
             to.setInvocationId(from.getInvocationId());
         } else if (from.getMethod() != null) {
-            to.addDecodedField(prefix + "method", from.getMethod());
+            to.addUniqueField(prefix + "method", from.getMethod());
         }
-    }
-
-    /** Parses a JSON object after a depth check. */
-    private static JSONObject parseObject(String text) {
-        if (DecoderUtils.isTooDeep(text)) {
-            throw new IllegalArgumentException("JSON nesting is too deep");
-        }
-        return JSONObject.fromObject(text);
     }
 
     /**
@@ -184,7 +196,7 @@ public class BlazorPackDecoder {
      * @param payload Raw payload bytes
      * @return Decoded message or null
      */
-    private BlazorPackMessage decodeTextMessage(byte[] payload) {
+    private BlazorPackMessage decodeTextMessage(byte[] payload, FrameBudget budget) {
         String text = new String(payload, StandardCharsets.UTF_8);
 
         BlazorPackMessage message = new BlazorPackMessage();
@@ -204,7 +216,7 @@ public class BlazorPackDecoder {
             }
 
             // Parse each record into its own message, so that no record hides another one.
-            Part part = new Part(index++, parseRecord(record));
+            Part part = new Part(index++, parseRecord(record, budget));
             if (isPing(part.message())) {
                 // Pings do not count against the limit.
                 ping = part;
@@ -240,10 +252,11 @@ public class BlazorPackDecoder {
      * Parses one text record. A rejected record keeps its text in the decoded data, so that the
      * rules can read it.
      */
-    private BlazorPackMessage parseRecord(String record) {
+    private BlazorPackMessage parseRecord(String record, FrameBudget budget) {
+        budget.startMessage();
         try {
             BlazorPackMessage one = new BlazorPackMessage();
-            parseSignalRMessage(parseObject(record), one);
+            parseSignalRMessage(BoundedJsonReader.readObject(record, budget), one);
             return one;
         } catch (Exception | StackOverflowError e) {
             LOGGER.debug("Rejected a text record: {}", e.toString());
@@ -265,7 +278,7 @@ public class BlazorPackDecoder {
      * @param payload Raw payload bytes
      * @return Decoded message or null
      */
-    private BlazorPackMessage decodeBinaryMessage(byte[] payload) {
+    private BlazorPackMessage decodeBinaryMessage(byte[] payload, FrameBudget budget) {
         if (payload.length < 1) {
             return null;
         }
@@ -279,35 +292,54 @@ public class BlazorPackDecoder {
         // A Ping starts with the length 2, which is also a format marker. Read such a frame as
         // length-prefixed hub messages, or the Pings hide the messages after them.
         if (firstByte == TEXT_MESSAGE_FORMAT && startsWithPing(payload)) {
-            return decodeMessagePackMessage(payload);
+            return decodeMessagePackMessage(payload, budget);
         }
 
         // Check if this is a SignalR binary format message (starts with 0x01 or 0x02).
         // NOTE: 0x01 and 0x02 are also valid VarInt length prefixes (values 1 and 2) used in
         // Blazor Pack format. Try SignalR first, fall back to Blazor Pack if it fails.
         if (firstByte == BINARY_MESSAGE_FORMAT || firstByte == TEXT_MESSAGE_FORMAT) {
-            BlazorPackMessage result = decodeSignalRBinaryMessage(payload);
+            BlazorPackMessage result = decodeSignalRBinaryMessage(payload, budget);
             if (result != null) {
                 return result;
             }
             // SignalR format failed — first byte is likely a VarInt length prefix, not a format marker
-            return decodeMessagePackMessage(payload);
+            return decodeMessagePackMessage(payload, budget);
         }
 
         // Otherwise, try to decode as raw MessagePack (Blazor Pack format)
-        return decodeMessagePackMessage(payload);
+        return decodeMessagePackMessage(payload, budget);
     }
 
-    /** Returns true when the frame starts with the MessagePack Ping: length 2, list [6]. */
-    private static boolean startsWithPing(byte[] payload) {
-        return payload.length >= 3
-                && payload[0] == 2
-                && (payload[1] & 0xFF) == 0x91
-                && payload[2] == 6;
+    /**
+     * Returns true when the frame starts with the MessagePack Ping (length 2, list [6]) and the
+     * complete frame is a chain of length-prefixed arrays.
+     */
+    private boolean startsWithPing(byte[] payload) {
+        if (payload.length < 3
+                || payload[0] != 2
+                || (payload[1] & 0xFF) != 0x91
+                || payload[2] != 6) {
+            return false;
+        }
+        ByteBuffer buffer = ByteBuffer.wrap(payload);
+        while (buffer.hasRemaining()) {
+            int length = readPackVarInt(buffer);
+            if (length <= 0 || length > buffer.remaining()) {
+                return false;
+            }
+            int first = buffer.get(buffer.position()) & 0xFF;
+            // Each hub message is an array.
+            if ((first & 0xf0) != 0x90 && first != 0xdc && first != 0xdd) {
+                return false;
+            }
+            buffer.position(buffer.position() + length);
+        }
+        return true;
     }
 
     /** Decode a SignalR binary format message. */
-    private BlazorPackMessage decodeSignalRBinaryMessage(byte[] payload) {
+    private BlazorPackMessage decodeSignalRBinaryMessage(byte[] payload, FrameBudget budget) {
         BlazorPackMessage message = new BlazorPackMessage();
         message.setBinary(true);
         message.setRawBytes(payload.clone());
@@ -324,15 +356,15 @@ public class BlazorPackDecoder {
 
         switch (formatType) {
             case BINARY_MESSAGE_FORMAT:
-                return decodeBinaryDataMessage(buffer, message);
+                return decodeBinaryDataMessage(buffer, message, budget);
             case TEXT_MESSAGE_FORMAT:
-                return decodeBinaryTextMessage(buffer, message);
+                return decodeBinaryTextMessage(buffer, message, budget);
             default:
                 // Unknown format - try to parse as JSON directly
                 LOGGER.debug(
                         "Unknown binary message format: 0x{}, trying direct JSON parse",
                         formatType);
-                return tryParseAsJson(payload, message);
+                return tryParseAsJson(payload, message, budget);
         }
     }
 
@@ -348,7 +380,7 @@ public class BlazorPackDecoder {
 
     /** Decode a binary data message (format 0x01). */
     private BlazorPackMessage decodeBinaryDataMessage(
-            ByteBuffer buffer, BlazorPackMessage message) {
+            ByteBuffer buffer, BlazorPackMessage message, FrameBudget budget) {
         try {
             // Read length-prefixed data
             if (buffer.remaining() < 1) {
@@ -369,8 +401,8 @@ public class BlazorPackDecoder {
             LOGGER.debug("Binary data message JSON: {}", jsonStr);
 
             try {
-                JSONObject json = parseObject(jsonStr);
-                parseSignalRMessage(json, message);
+                parseSignalRMessage(BoundedJsonReader.readObject(jsonStr, budget), message);
+                message.setRawPayload(jsonStr);
             } catch (Exception | StackOverflowError e) {
                 // Not valid JSON, store as base64. The rules read the text.
                 message.addDecodedField(REJECTED_FIELD, jsonStr);
@@ -378,6 +410,7 @@ public class BlazorPackDecoder {
                 message.setMessageType(BlazorPackMessageType.UNKNOWN);
             }
 
+            noteRest(buffer, message);
             return message;
         } catch (Exception e) {
             LOGGER.debug("Error decoding binary data message: {}", e.getMessage());
@@ -387,7 +420,7 @@ public class BlazorPackDecoder {
 
     /** Decode a binary text message (format 0x02). */
     private BlazorPackMessage decodeBinaryTextMessage(
-            ByteBuffer buffer, BlazorPackMessage message) {
+            ByteBuffer buffer, BlazorPackMessage message, FrameBudget budget) {
         try {
             if (buffer.remaining() < 1) {
                 return null;
@@ -408,7 +441,8 @@ public class BlazorPackDecoder {
 
             LOGGER.debug("Binary text message: {}", text);
 
-            BlazorPackMessage result = decodeTextMessage(data);
+            BlazorPackMessage result = decodeTextMessage(data, budget);
+            noteRest(buffer, result);
             // Preserve binary flag and raw bytes from the outer wrapper
             result.setBinary(true);
             result.setRawBytes(message.getRawBytes());
@@ -416,6 +450,13 @@ public class BlazorPackDecoder {
         } catch (Exception e) {
             LOGGER.debug("Error decoding binary text message: {}", e.getMessage());
             return null;
+        }
+    }
+
+    /** Marks a message when bytes follow the declared length. The rules do not read them. */
+    private static void noteRest(ByteBuffer buffer, BlazorPackMessage message) {
+        if (buffer.hasRemaining()) {
+            message.noteNotChecked(buffer.remaining() + " bytes after the message were not read");
         }
     }
 
@@ -429,7 +470,7 @@ public class BlazorPackDecoder {
      *
      * <pre>VarInt(len1) + MessagePack(hubMsg1) [+ VarInt(len2) + MessagePack(hubMsg2) ...]</pre>
      */
-    private BlazorPackMessage decodeMessagePackMessage(byte[] payload) {
+    private BlazorPackMessage decodeMessagePackMessage(byte[] payload, FrameBudget budget) {
         BlazorPackMessage message = new BlazorPackMessage();
         message.setBinary(true);
         message.setRawBytes(payload.clone());
@@ -443,12 +484,17 @@ public class BlazorPackDecoder {
             // First, try to parse as VarInt-prefixed Blazor Pack messages. This correctly handles
             // multi-message frames where VarInt prefixes > 127 bytes span 2+ bytes and would be
             // misinterpreted by decodeAll() as MessagePack values (fixstr, fixmap, etc.).
-            List<List<Object>> hubMessages = tryParseVarIntPrefixedMessages(payload);
+            HubFrame frame = new HubFrame();
+            List<List<Object>> hubMessages =
+                    tryParseVarIntPrefixedMessages(payload, budget, frame);
 
             if (hubMessages == null) {
                 // VarInt-prefixed parsing failed — fall back to raw decodeAll() approach for
                 // single-message frames and edge cases.
-                hubMessages = decodeUsingDecodeAll(payload, message);
+                // The failed attempt must not use the budget or leave marks.
+                budget.reset();
+                frame = new HubFrame();
+                hubMessages = decodeUsingDecodeAll(payload, message, budget);
                 if (hubMessages == null) {
                     // decodeAll() also failed — already populated error fields in message
                     return message;
@@ -458,7 +504,7 @@ public class BlazorPackDecoder {
             Object decoded;
             if (hubMessages.isEmpty()) {
                 // No hub message found — fall back to raw representation
-                List<Object> allValues = msgPackDecoder.decodeAll(payload);
+                List<Object> allValues = msgPackDecoder.decodeAll(payload, budget);
                 decoded = allValues;
             } else if (hubMessages.size() == 1) {
                 decoded = hubMessages.get(0);
@@ -466,7 +512,7 @@ public class BlazorPackDecoder {
                 // Multiple hub messages in one frame — wrap them in an outer List so the encoder
                 // can round-trip them correctly (list-of-lists signals multi-message format).
                 decoded = new ArrayList<>(hubMessages);
-                message.addDecodedField("messageCount", hubMessages.size());
+                message.addDecodedField("messageCount", hubMessages.size() + frame.dropped);
                 LOGGER.debug(
                         "Multi-message Blazor Pack payload: {} hub messages", hubMessages.size());
             }
@@ -485,8 +531,8 @@ public class BlazorPackDecoder {
                         selected.add(i);
                     }
                 }
-                int skipped = Math.max(0, selected.size() - MAX_BATCHED_MESSAGES);
-                if (skipped > 0) {
+                int skipped = Math.max(0, selected.size() - MAX_BATCHED_MESSAGES) + frame.dropped;
+                if (selected.size() > MAX_BATCHED_MESSAGES) {
                     // Keep the first messages and always the last one.
                     int lastIndex = selected.get(selected.size() - 1);
                     selected = new ArrayList<>(selected.subList(0, MAX_BATCHED_MESSAGES - 1));
@@ -503,6 +549,9 @@ public class BlazorPackDecoder {
                     parts.add(new Part(i, one));
                 }
                 combine(parts, skipped, message);
+                if (!frame.extras.isEmpty()) {
+                    message.addUniqueField("extraValues", frame.extras);
+                }
             } else if (decoded instanceof Map) {
                 @SuppressWarnings("unchecked")
                 Map<String, Object> map = (Map<String, Object>) decoded;
@@ -523,9 +572,48 @@ public class BlazorPackDecoder {
         return message;
     }
 
-    /** Returns true for a MessagePack ping: a list that starts with the type 6. */
+    /** Returns true for a MessagePack ping: a list that holds only the type 6. */
     private static boolean isPingList(List<Object> list) {
-        return !list.isEmpty() && list.get(0) instanceof Number type && type.intValue() == 6;
+        return list.size() == 1 && list.get(0) instanceof Number type && type.intValue() == 6;
+    }
+
+    /** The parts of one binary frame that are not in the list of hub messages. */
+    private static final class HubFrame {
+        /** Values that are not hub messages. The rules read them. */
+        final List<Object> extras = new ArrayList<>();
+
+        /** The number of hub messages that the decoder did not keep. */
+        int dropped;
+
+        private int pings;
+        private int others;
+
+        /** The position of the latest message above the limit. */
+        private int latest;
+
+        /**
+         * Adds one hub message. Above the limit, it drops a ping. For other messages, it keeps
+         * only the latest one after the first ones.
+         */
+        void add(List<List<Object>> messages, List<Object> one) {
+            boolean ping = isPingList(one);
+            int count = ping ? ++pings : ++others;
+            if (count <= MAX_KEPT_MESSAGES) {
+                messages.add(one);
+                return;
+            }
+            if (ping) {
+                dropped++;
+                return;
+            }
+            if (count > MAX_KEPT_MESSAGES + 1) {
+                // Replace the previous latest message.
+                messages.remove(latest);
+                dropped++;
+            }
+            latest = messages.size();
+            messages.add(one);
+        }
     }
 
     /**
@@ -536,7 +624,8 @@ public class BlazorPackDecoder {
      *
      * @return list of decoded hub messages, or null if parsing fails
      */
-    private List<List<Object>> tryParseVarIntPrefixedMessages(byte[] payload) {
+    private List<List<Object>> tryParseVarIntPrefixedMessages(
+            byte[] payload, FrameBudget budget, HubFrame frame) {
         ByteBuffer buffer = ByteBuffer.wrap(payload);
         List<List<Object>> hubMessages = new ArrayList<>();
 
@@ -550,43 +639,52 @@ public class BlazorPackDecoder {
             // Extract the MessagePack bytes for this message
             byte[] msgBytes = new byte[length];
             buffer.get(msgBytes);
+            budget.startMessage();
 
-            // Decode as MessagePack
-            Object decoded = msgPackDecoder.decode(msgBytes);
-            if (decoded == null) {
+            // Decode all values of the chunk, so that no byte stays unread.
+            List<Object> values = msgPackDecoder.decodeSequence(msgBytes, budget);
+            if (values.isEmpty()) {
                 return null;
             }
 
-            if (decoded instanceof List) {
-                @SuppressWarnings("unchecked")
-                List<Object> list = (List<Object>) decoded;
-                if (isHubMessage(list)) {
-                    hubMessages.add(list);
-                } else {
-                    // Try to extract hub messages from nested structure
-                    for (Object inner : list) {
-                        if (inner instanceof List) {
-                            @SuppressWarnings("unchecked")
-                            List<Object> innerList = (List<Object>) inner;
-                            if (isHubMessage(innerList)) {
-                                hubMessages.add(innerList);
-                            }
+            for (int i = 0; i < values.size(); i++) {
+                Object decoded = values.get(i);
+                if (i == 0 && decoded instanceof List) {
+                    @SuppressWarnings("unchecked")
+                    List<Object> list = (List<Object>) decoded;
+                    if (isHubMessage(list)) {
+                        frame.add(hubMessages, list);
+                    } else {
+                        addNested(list, hubMessages, frame);
+                        // Without a hub message, this is not the Blazor Pack format.
+                        if (hubMessages.isEmpty()) {
+                            return null;
                         }
                     }
-                    // If no hub messages found in this value, still record the decoded value
-                    // so we don't lose data
-                    if (hubMessages.isEmpty()) {
-                        return null;
-                    }
+                } else if (decoded != null) {
+                    frame.extras.add(decoded);
                 }
-            } else {
-                // Non-list value — could be a standalone value or prefix metadata.
-                // This is fine for single-element messages but unusual for the first value.
-                // Continue to see if there are more messages.
             }
         }
 
         return hubMessages;
+    }
+
+    /** Adds the hub messages in a list. The other items go to the extra values. */
+    private void addNested(List<Object> list, List<List<Object>> hubMessages, HubFrame frame) {
+        for (Object inner : list) {
+            if (inner instanceof List) {
+                @SuppressWarnings("unchecked")
+                List<Object> innerList = (List<Object>) inner;
+                if (isHubMessage(innerList)) {
+                    frame.add(hubMessages, innerList);
+                    continue;
+                }
+            }
+            if (inner != null) {
+                frame.extras.add(inner);
+            }
+        }
     }
 
     /**
@@ -623,8 +721,9 @@ public class BlazorPackDecoder {
      * @return list of hub messages, or null if decoding failed entirely (error fields populated in
      *     {@code message})
      */
-    private List<List<Object>> decodeUsingDecodeAll(byte[] payload, BlazorPackMessage message) {
-        List<Object> allValues = msgPackDecoder.decodeAll(payload);
+    private List<List<Object>> decodeUsingDecodeAll(
+            byte[] payload, BlazorPackMessage message, FrameBudget budget) {
+        List<Object> allValues = msgPackDecoder.decodeAll(payload, budget);
 
         if (allValues.isEmpty()) {
             message.setRawPayload(Base64.getEncoder().encodeToString(payload));
@@ -840,10 +939,16 @@ public class BlazorPackDecoder {
             case 6: // Ping
                 message.setMessageType(BlazorPackMessageType.UNKNOWN);
                 message.addDecodedField("signalRType", "Ping");
+                // A ping with more elements holds data. The rules read it.
+                if (list.size() > 1) {
+                    addListElements(list, message);
+                }
                 break;
             case 7: // Close
                 message.setMessageType(BlazorPackMessageType.CIRCUIT_CLOSE);
                 message.addDecodedField("signalRType", "Close");
+                // Close holds an error text.
+                addListElements(list, message);
                 break;
             default:
                 // Try to detect type from content
@@ -992,6 +1097,9 @@ public class BlazorPackDecoder {
     /** Add list elements as decoded fields, processing byte arrays. */
     private void addListElements(List<Object> list, BlazorPackMessage message) {
         int limit = Math.min(list.size(), MAX_LIST_ELEMENTS);
+        if (list.size() > limit) {
+            message.noteNotChecked("some list elements have no own field");
+        }
         for (int i = 0; i < limit; i++) {
             Object item = list.get(i);
             String key = "arg_" + i;
@@ -1100,13 +1208,15 @@ public class BlazorPackDecoder {
     }
 
     /** Try to parse the payload as JSON directly (for unknown binary formats). */
-    private BlazorPackMessage tryParseAsJson(byte[] payload, BlazorPackMessage message) {
+    private BlazorPackMessage tryParseAsJson(
+            byte[] payload, BlazorPackMessage message, FrameBudget budget) {
         try {
             String text = new String(payload, StandardCharsets.UTF_8);
             LOGGER.debug("Trying to parse as JSON: {}", text);
 
-            parseObject(text);
-            BlazorPackMessage result = decodeTextMessage(payload);
+            // Check that the text is one JSON object.
+            BoundedJsonReader.readObject(text, new FrameBudget());
+            BlazorPackMessage result = decodeTextMessage(payload, budget);
             // Preserve binary flag and raw bytes from the outer wrapper
             result.setBinary(true);
             result.setRawBytes(message.getRawBytes());
@@ -1122,9 +1232,9 @@ public class BlazorPackDecoder {
     }
 
     /** Parse a SignalR JSON message and extract Blazor-specific data. */
-    private void parseSignalRMessage(JSONObject json, BlazorPackMessage message) {
+    private void parseSignalRMessage(Map<String, Object> json, BlazorPackMessage message) {
         // Cache the type value to avoid repeated parsing
-        int signalRType = json.has("type") ? json.getInt("type") : -1;
+        int signalRType = json.containsKey("type") ? toInt(json.get("type")) : -1;
         if (signalRType >= 0) {
             message.addDecodedField("signalRType", signalRType);
             LOGGER.debug("SignalR message type: {}", signalRType);
@@ -1137,28 +1247,31 @@ public class BlazorPackDecoder {
             LOGGER.debug("Parsed as JS Interop invocation");
         }
         // Check for render batches
-        else if (json.has("renderBatch")) {
+        else if (json.containsKey("renderBatch")) {
             parseRenderBatch(json, message);
             message.setMessageType(BlazorPackMessageType.RENDER_BATCH);
             LOGGER.debug("Parsed as Render Batch");
         }
         // Check for close message
-        else if (json.has("Close")) {
+        else if (json.containsKey("Close")) {
             message.setMessageType(BlazorPackMessageType.CIRCUIT_CLOSE);
-            message.addDecodedField("closeMessage", json.getString("Close"));
+            message.addDecodedField("closeMessage", String.valueOf(json.get("Close")));
         }
         // Check for protocol handshake
-        else if (json.has("protocol") && "blazorpack".equals(json.getString("protocol"))) {
+        else if ("blazorpack".equals(String.valueOf(json.get("protocol")))) {
             message.setMessageType(BlazorPackMessageType.PROTOCOL_HANDSHAKE);
-            message.addDecodedField("protocol", json.getString("protocol"));
+            message.addDecodedField("protocol", json.get("protocol"));
             message.addDecodedField("version", json.get("version"));
             LOGGER.debug("Parsed as Blazor Pack protocol handshake");
-            return; // Return early for handshake messages
         }
         // Check for Ping message
-        else if (json.has("Ping")) {
+        else if (json.containsKey("Ping")) {
             message.setMessageType(BlazorPackMessageType.UNKNOWN);
             message.addDecodedField("ping", true);
+            // A value in the Ping field is data. Keep it.
+            if (!isEmptyValue(json.get("Ping"))) {
+                message.addDecodedField("Ping", json.get("Ping"));
+            }
         }
         // Check for Completion message - SignalR type 3
         else if (signalRType == 3) {
@@ -1172,86 +1285,107 @@ public class BlazorPackDecoder {
         else {
             message.setMessageType(BlazorPackMessageType.UNKNOWN);
             // Add all fields to decoded data
-            for (Object key : json.keySet()) {
-                message.addDecodedField(
-                        key.toString(), jsonElementToObject(json.get(key.toString())));
-            }
+            json.forEach(message::addDecodedField);
             LOGGER.debug("Parsed as generic message with keys: {}", json.keySet());
+            return;
         }
 
-        // Store raw JSON for reference
-        message.setRawPayload(json.toString());
+        // Keep the fields that the steps above did not read. The rules must see them.
+        json.forEach(
+                (key, value) -> {
+                    boolean read =
+                            switch (key) {
+                                case "type", "renderBatch", "Close", "Ping" -> true;
+                                case "target" -> signalRType == 1;
+                                default -> false;
+                            };
+                    if (!read && !message.getDecodedData().containsKey(key)) {
+                        message.addDecodedField(key, value);
+                    }
+                });
+    }
+
+    /** Returns the message type number. A record with another value is rejected. */
+    private static int toInt(Object value) {
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        return Integer.parseInt(String.valueOf(value));
+    }
+
+    /** Returns true for a value that holds no data. */
+    private static boolean isEmptyValue(Object value) {
+        return value == null
+                || Boolean.TRUE.equals(value)
+                || "".equals(value)
+                || value instanceof Map<?, ?> map && map.isEmpty();
     }
 
     /** Parse a JS interop invocation message (SignalR type 1). */
-    private void parseInvocation(JSONObject json, BlazorPackMessage message) {
-        if (json.has("target")) {
-            String target = json.getString("target");
+    private void parseInvocation(Map<String, Object> json, BlazorPackMessage message) {
+        if (json.get("target") != null) {
+            String target = String.valueOf(json.get("target"));
             message.addDecodedField("method", target);
             message.setMethod(target);
             LOGGER.debug("Invocation target: {}", target);
         }
-        if (json.has("arguments")) {
-            Object argsObj = json.get("arguments");
-            if (argsObj instanceof JSONArray) {
-                JSONArray args = (JSONArray) argsObj;
-                List<Object> argsList = jsonArrayToList(args);
-                message.addDecodedField("arguments", argsList);
-                LOGGER.debug("Invocation arguments: {}", argsList);
-            } else {
-                message.addDecodedField("arguments", argsObj);
-            }
+        if (json.containsKey("arguments")) {
+            message.addDecodedField("arguments", json.get("arguments"));
         }
-        if (json.has("invocationId")) {
-            String invId = json.get("invocationId").toString();
+        parseInvocationId(json, message);
+    }
+
+    /** Adds the invocation ID, when the record has one. */
+    private static void parseInvocationId(
+            Map<String, Object> json, BlazorPackMessage message) {
+        if (json.get("invocationId") != null) {
+            String invId = String.valueOf(json.get("invocationId"));
             message.addDecodedField("invocationId", invId);
             message.setInvocationId(invId);
         }
     }
 
     /** Parse a completion message (SignalR type 3). */
-    private void parseCompletion(JSONObject json, BlazorPackMessage message) {
-        if (json.has("invocationId")) {
-            String invId = json.get("invocationId").toString();
-            message.addDecodedField("invocationId", invId);
-            message.setInvocationId(invId);
+    private void parseCompletion(Map<String, Object> json, BlazorPackMessage message) {
+        parseInvocationId(json, message);
+        if (json.containsKey("result")) {
+            message.addDecodedField("result", json.get("result"));
         }
-        if (json.has("result")) {
-            message.addDecodedField("result", jsonElementToObject(json.get("result")));
-        }
-        if (json.has("error")) {
-            message.addDecodedField("error", json.getString("error"));
+        if (json.containsKey("error")) {
+            message.addDecodedField("error", String.valueOf(json.get("error")));
             message.setMessageType(BlazorPackMessageType.ERROR);
         }
     }
 
     /** Parse a stream item message (SignalR type 2). */
-    private void parseStreamItem(JSONObject json, BlazorPackMessage message) {
-        if (json.has("invocationId")) {
+    private void parseStreamItem(Map<String, Object> json, BlazorPackMessage message) {
+        if (json.containsKey("invocationId")) {
             message.addDecodedField("invocationId", json.get("invocationId"));
         }
-        if (json.has("item")) {
-            message.addDecodedField("item", jsonElementToObject(json.get("item")));
+        if (json.containsKey("item")) {
+            message.addDecodedField("item", json.get("item"));
         }
     }
 
     /** Parse a render batch message. */
-    private void parseRenderBatch(JSONObject json, BlazorPackMessage message) {
-        if (json.has("renderBatch")) {
-            JSONObject batch = json.getJSONObject("renderBatch");
-            if (batch.has("components")) {
-                message.addDecodedField("components", batch.get("components").toString());
-            }
-            if (batch.has("references")) {
-                JSONArray refs = batch.getJSONArray("references");
-                for (int i = 0; i < refs.size(); i++) {
-                    message.addReference(refs.get(i).toString());
-                }
-            }
-            if (batch.has("dispatcher")) {
-                message.addDecodedField("dispatcher", batch.get("dispatcher"));
-            }
+    private void parseRenderBatch(Map<String, Object> json, BlazorPackMessage message) {
+        if (!(json.get("renderBatch") instanceof Map<?, ?> batch)) {
+            throw new IllegalArgumentException("renderBatch is not an object");
         }
+        Map<String, Object> rest = new LinkedHashMap<>();
+        batch.forEach((key, value) -> rest.put(String.valueOf(key), value));
+        if (rest.containsKey("components")) {
+            message.addDecodedField("components", rest.remove("components"));
+        }
+        if (rest.get("references") instanceof List<?> refs) {
+            refs.forEach(ref -> message.addReference(String.valueOf(ref)));
+            rest.remove("references");
+        }
+        if (rest.containsKey("dispatcher")) {
+            message.addDecodedField("dispatcher", rest.remove("dispatcher"));
+        }
+        // Keep the other fields of the batch.
+        rest.forEach((key, value) -> message.addUniqueField("renderBatch_" + key, value));
     }
 
     /** Read a variable-length integer from the buffer. */
@@ -1278,37 +1412,5 @@ public class BlazorPackDecoder {
         }
 
         return value;
-    }
-
-    /** Convert JSON element to a Java object. */
-    private Object jsonElementToObject(Object element) {
-        if (element == null) {
-            return null;
-        } else if (element instanceof String
-                || element instanceof Number
-                || element instanceof Boolean) {
-            return element;
-        } else if (element instanceof JSONArray) {
-            return jsonArrayToList((JSONArray) element);
-        } else if (element instanceof JSONObject) {
-            return jsonObjectToMap((JSONObject) element);
-        }
-        return element.toString();
-    }
-
-    private Map<String, Object> jsonObjectToMap(JSONObject obj) {
-        Map<String, Object> map = new HashMap<>();
-        for (Object key : obj.keySet()) {
-            map.put(key.toString(), jsonElementToObject(obj.get(key.toString())));
-        }
-        return map;
-    }
-
-    private List<Object> jsonArrayToList(JSONArray array) {
-        List<Object> list = new ArrayList<>();
-        for (int i = 0; i < array.size(); i++) {
-            list.add(jsonElementToObject(array.get(i)));
-        }
-        return list;
     }
 }

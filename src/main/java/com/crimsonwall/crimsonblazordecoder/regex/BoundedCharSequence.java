@@ -17,12 +17,11 @@
  */
 package com.crimsonwall.crimsonblazordecoder.regex;
 
-import java.util.concurrent.atomic.AtomicInteger;
-
 /**
  * A CharSequence that fails after a set number of character reads.
  *
- * <p>This stops a slow regular expression from running without a limit.
+ * <p>This stops a slow regular expression from running without a limit. Use one object on one
+ * thread only.
  */
 public final class BoundedCharSequence implements CharSequence {
 
@@ -43,7 +42,7 @@ public final class BoundedCharSequence implements CharSequence {
     private final String delegate;
 
     /** The reads that remain. Sub-sequences share this budget. */
-    private final AtomicInteger remaining;
+    private final int[] remaining;
 
     /**
      * Creates a bounded view of a string.
@@ -52,12 +51,21 @@ public final class BoundedCharSequence implements CharSequence {
      * @param accessLimit the number of character reads that are permitted
      */
     public BoundedCharSequence(String delegate, int accessLimit) {
-        this(delegate, new AtomicInteger(accessLimit));
+        this(delegate, new int[] {accessLimit});
+        this.limit = accessLimit;
     }
 
-    private BoundedCharSequence(String delegate, AtomicInteger accessBudget) {
+    private BoundedCharSequence(String delegate, int[] accessBudget) {
         this.delegate = delegate;
         this.remaining = accessBudget;
+    }
+
+    /** The permitted reads of this view. */
+    private int limit;
+
+    /** Returns the number of reads that this view used. */
+    int reads() {
+        return limit - Math.max(0, remaining[0]);
     }
 
     @Override
@@ -67,7 +75,7 @@ public final class BoundedCharSequence implements CharSequence {
 
     @Override
     public char charAt(int index) {
-        if (remaining.decrementAndGet() < 0) {
+        if (--remaining[0] < 0) {
             throw new IllegalStateException("Regex character access limit exceeded");
         }
         return delegate.charAt(index);

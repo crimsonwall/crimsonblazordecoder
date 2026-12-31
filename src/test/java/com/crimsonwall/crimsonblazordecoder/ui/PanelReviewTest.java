@@ -205,4 +205,22 @@ class PanelReviewTest {
 
         assertEquals(0, counts[0]);
     }
+
+    @Test
+    void bulkDecodeCountsTheOldFramesThatItSkips() throws Exception {
+        zap.extension.getMessageStore().setListener(null);
+        for (int i = 0; i <= BlazorMessageStore.MAX_MESSAGES; i++) {
+            BlazorPackMessage message = ZapHarness.message("CW-value");
+            message.setTimestamp(i + 1);
+            zap.extension.getMessageStore().add(message);
+        }
+        DecodeBlazorPopupMenu menu = new DecodeBlazorPopupMenu(zap.extension, true);
+
+        menu.decodeStored(
+                new BlazorPackDecoder(),
+                List.of(stored(1, blazorFrame())),
+                zap.extension.getSessionGeneration());
+
+        assertEquals(1, menu.getSkippedOld());
+    }
 }

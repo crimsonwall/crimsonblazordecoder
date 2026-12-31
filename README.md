@@ -132,6 +132,10 @@ Once built, install the add-on via **Tools > Manage Add-ons > Load Add-on from F
 - Hex dump display truncated to 4,096 bytes
 - Regex matching limited to 5,000 characters for each message of a frame
 - At most 500 messages of one frame are checked, plus Pings. The last message is always checked
+- Regex rules read at most 200,000 characters of one frame. Short messages stay complete and long messages share the rest
+- One rule has a read limit for one frame. All rules have 10 seconds for one frame
+- The decoder keeps about 300,000 values of one frame. The JSON text of a message stops near 2,000,000 characters
+- `crimsonNotChecked` in the data, or a result `Not checked completely: <rule>`, shows that a part was not checked
 - Each regex has a character read limit that grows with the input (prevents catastrophic backtracking)
 
 ## License

@@ -57,6 +57,9 @@ public class BlazorMessageStore {
     /** Queued checks of removed messages can use the byte limit divided by this number. */
     private static final int ORPHAN_SHARE = 4;
 
+    /** A queued check of a removed message above this size keeps only its rule texts. */
+    private static final long SLIM_ABOVE_BYTES = 64 * 1024;
+
     /** How long {@link #shutdown()} waits for the worker thread. */
     private static final long SHUTDOWN_WAIT_MS = 2000;
 
@@ -213,8 +216,15 @@ public class BlazorMessageStore {
         if (task == null || task.orphanSize > 0) {
             return;
         }
-        task.orphanSize = size;
-        orphanBytes += size;
+        long kept = size;
+        // A check that did not start needs only the rule texts. This frees most of the memory.
+        if (size > SLIM_ABOVE_BYTES && !task.started) {
+            task.message = message.ruleCopy();
+            pending.remove(message);
+            kept = task.message.estimatedBytes();
+        }
+        task.orphanSize = kept;
+        orphanBytes += kept;
         orphans.add(task);
         while (orphanBytes > maxBytes / ORPHAN_SHARE && !orphans.isEmpty()) {
             CheckTask oldest = orphans.poll();
@@ -351,7 +361,10 @@ public class BlazorMessageStore {
                 && a.isOutgoing() == b.isOutgoing();
     }
 
-    /** Removes all messages from memory. Queued messages still raise their alerts. */
+    /**
+     * Removes all messages from memory. Queued messages still raise their alerts, up to the memory
+     * limit for queued checks.
+     */
     public synchronized void clear() {
         releaseAll(Collections.emptySet());
         removedUpTo = Long.MIN_VALUE;
@@ -458,7 +471,12 @@ public class BlazorMessageStore {
 
     /** Checks one new message, then tells the listener, then raises the alerts. */
     private final class CheckTask implements Runnable {
-        private final BlazorPackMessage message;
+        /** The message, or its small copy. Guarded by the store. */
+        private BlazorPackMessage message;
+
+        /** True when the check runs. Guarded by the store. */
+        private boolean started;
+
         private final long view;
         private final long alerts;
 
@@ -473,20 +491,25 @@ public class BlazorMessageStore {
 
         @Override
         public void run() {
-            Set<String> matches = match(message);
+            BlazorPackMessage checked;
+            synchronized (BlazorMessageStore.this) {
+                started = true;
+                checked = message;
+            }
+            Set<String> matches = match(checked);
             synchronized (BlazorMessageStore.this) {
                 // Do not show a message that the store already removed.
                 if (listener != null
                         && view == viewGeneration
-                        && sizes.containsKey(message)) {
-                    listener.messageAdded(message, matches);
+                        && sizes.containsKey(checked)) {
+                    listener.messageAdded(checked, matches);
                 }
                 finish(this);
             }
             // Raise alerts without the lock. ZAP can wait for the UI thread here.
             if (!matches.isEmpty() && alerts == alertGeneration) {
                 try {
-                    alerter.accept(message, matches);
+                    alerter.accept(checked, matches);
                 } catch (RuntimeException e) {
                     LOGGER.warn("Failed to raise alerts", e);
                 }

@@ -10,11 +10,22 @@ All notable changes to this add-on will be documented in this file.
 - Pings no longer hide later messages of a frame. Skipped messages are marked and logged.
 - Brackets in a string no longer stop the parse of a text record. The rules read rejected records.
 - Cut depth, arrays and maps show a truncation marker. A cut message cannot be sent.
+- One frame has limits for decoded values, JSON text, rule input, rule reads and rule time.
+- A message shows `crimsonNotChecked` when the rules cannot read all of its data.
+- A rule that cannot check all of a message shows `Not checked completely: <rule>`.
+- Nested brackets in a string can no longer make a very large JSON text.
+- Values below the depth limit give one marker and one log line.
+- A record that looks like a Ping keeps its data. Extra fields and elements reach the rules.
+- A second field with the same name, or text after a record, no longer hides data.
+- The rules skip `arg_4_0`, `arg_4_1`, `rawPayload` and `messagePackData` only for numbers and hex.
+- A text frame that starts with the bytes of a binary Ping is read as text.
+- "Decode All" tells you how many old frames it did not add.
+- Clear keeps the queued checks of large messages in a smaller form.
 - A table change keeps your text in the Modify and Notes tabs.
 - The table removes all old rows after a session load.
 - Queued regex checks of removed messages have a memory limit.
 - A JSON Ping is no longer the main message of a batch.
-- Each message of a batch has its own 5,000 character regex limit.
+- Each message of a batch has its own 5,000 character regex limit, within the frame limit.
 - "Decode All" stops when the session changes. It does not add removed frames again.
 - Deleted regex rules stay deleted. A damaged rules file gets a `.bak` copy before a save.
 

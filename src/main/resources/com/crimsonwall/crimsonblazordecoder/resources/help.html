@@ -108,7 +108,8 @@
 <h3>How Regex Matching Works</h3>
 <ul>
 <li><strong>Scope</strong> — Regex matching is scoped to the decoded data fields only. Metadata fields (timestamp, messageId, rawPayload) are excluded to prevent false positives.</li>
-<li><strong>Truncation</strong> — Each message of a frame is truncated to 5000 characters for regex matching. At most 500 messages of one frame are checked. The last message is always checked.</li>
+<li><strong>Truncation</strong> — Each message of a frame is truncated to 5000 characters for regex matching. At most 500 messages of one frame are checked. The last message is always checked. The rules read at most 200,000 characters of one frame. Short messages stay complete and long messages share the rest.</li>
+<li><strong>Not checked</strong> — A <code>crimsonNotChecked</code> field in the data shows that the rules could not read all of a message. A result <code>Not checked completely: rule name</code> shows that a rule reached its limit. Such rows are highlighted. Examine these messages yourself.</li>
 <li><strong>Safeguards</strong> — Protection against catastrophic backtracking: each pattern has a character read limit that grows with the input.</li>
 <li><strong>Direction filtering</strong> — Rules can be enabled separately for Client→Server and Server→Client messages.</li>
 </ul>

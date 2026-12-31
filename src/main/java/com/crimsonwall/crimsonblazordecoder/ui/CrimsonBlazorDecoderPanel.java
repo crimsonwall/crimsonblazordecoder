@@ -1405,8 +1405,10 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel
             if (p == null) continue;
 
             try {
+                // This runs on the UI thread. Use the limit of one rule input.
                 CharSequence bounded = new BoundedCharSequence(
-                        dataSection, BoundedCharSequence.limitFor(dataSection.length()));
+                        dataSection,
+                        BoundedCharSequence.limitFor(BlazorPackMessage.MAX_RULE_PART));
                 Matcher m = p.matcher(bounded);
                 while (m.find()) {
                     int start = sectionStart + m.start();

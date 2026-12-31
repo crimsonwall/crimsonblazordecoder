@@ -59,6 +59,9 @@ public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
     private final ExtensionCrimsonBlazorDecoder extension;
     private final boolean bulkMode;
 
+    /** The old frames that the last bulk decode did not add. */
+    private volatile int skippedOld;
+
     /**
      * Creates a popup menu item for decoding Blazor messages.
      *
@@ -201,13 +204,20 @@ public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
                     return;
                 }
                 LOGGER.info("Bulk decode: {} decoded from {} checked", counts[0], counts[1]);
-                showInfo(
+                String text =
                         Constant.messages.getString(
                                 counts[2] == 0
                                         ? "crimsonblazordecoder.decode.bulk.result"
                                         : "crimsonblazordecoder.decode.bulk.stopped",
                                 counts[0],
-                                counts[1]));
+                                counts[1]);
+                if (skippedOld > 0) {
+                    text +=
+                            "\n"
+                                    + Constant.messages.getString(
+                                            "crimsonblazordecoder.decode.bulk.old", skippedOld);
+                }
+                showInfo(text);
             }
         }.execute();
     }
@@ -233,6 +243,8 @@ public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
         long removedUpTo = store == null ? Long.MIN_VALUE : store.getRemovedUpTo();
         int decodedCount = 0;
         int totalChecked = 0;
+        int old = 0;
+        skippedOld = 0;
         for (WebSocketMessageDTO wsMsg : messages) {
             Integer opcode = wsMsg.getOpcode();
             if (opcode == null
@@ -270,13 +282,15 @@ public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
             decoded.setOutgoing(Boolean.TRUE.equals(wsMsg.isOutgoing()));
             if (wsMsg.getTimestamp() != null) {
                 decoded.setTimestamp(wsMsg.getTimestamp());
-                if (decoded.getTimestamp() <= removedUpTo) {
-                    continue;
-                }
             }
             Integer count = known.get(key(decoded));
             if (count != null && count > 0) {
                 known.put(key(decoded), count - 1);
+                continue;
+            }
+            // The frame left the list because of a limit, or it is older than such a frame.
+            if (wsMsg.getTimestamp() != null && decoded.getTimestamp() <= removedUpTo) {
+                skippedOld = ++old;
                 continue;
             }
             if (!extension.addDecodedMessage(decoded, generation)) {
@@ -285,6 +299,11 @@ public class DecodeBlazorPopupMenu extends ExtensionPopupMenuItem {
             decodedCount++;
         }
         return new int[] {decodedCount, totalChecked, 0};
+    }
+
+    /** Returns the number of old frames that the last bulk decode did not add. */
+    int getSkippedOld() {
+        return skippedOld;
     }
 
     /** Identifies one frame by channel, time, direction and the start of its text. */

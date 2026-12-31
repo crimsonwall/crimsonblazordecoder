@@ -32,6 +32,34 @@ public class BlazorPackMessage {
 
     private static final int MAX_HEX_DISPLAY = 256;
 
+    /** The maximum length of the data in a JSON text of one message. */
+    static final int MAX_JSON_CHARS = 2_000_000;
+
+    /** The number of characters that the rules read from one message of a frame. */
+    public static final int MAX_RULE_PART = 5000;
+
+    /** The number of characters that the rules read from one frame. */
+    public static final int MAX_RULE_FRAME = 200_000;
+
+    /** The number of parts of one frame. Field names from the server cannot add more. */
+    private static final int MAX_RULE_PARTS = 501;
+
+    /** The field that tells the user that a part of the frame was not checked. */
+    public static final String NOT_CHECKED_FIELD = "crimsonNotChecked";
+
+    private static final String CUT = "[crimson-truncated]";
+
+    /** The rule texts of a copy that has no decoded data, or null. */
+    private RuleInput fixedRuleInput;
+
+    /**
+     * The texts that the rules read.
+     *
+     * @param texts one text for each message of the frame
+     * @param cut true when the rules cannot read all the data
+     */
+    public record RuleInput(List<String> texts, boolean cut) {}
+
     private BlazorPackMessageType messageType;
     private int messageId;
     private String rawPayload;
@@ -71,6 +99,9 @@ public class BlazorPackMessage {
         size += rawBytes == null ? 0 : rawBytes.length;
         size += rawPayload == null ? 0 : 2L * rawPayload.length();
         size += persistedJson == null ? 0 : 2L * persistedJson.length();
+        if (fixedRuleInput != null) {
+            size += sizeOf(fixedRuleInput.texts(), 0);
+        }
         return size + sizeOf(decodedData, 0) + sizeOf(references, 0);
     }
 
@@ -199,6 +230,35 @@ public class BlazorPackMessage {
      */
     public void addDecodedField(String key, Object value) {
         this.decodedData.put(key, value);
+    }
+
+    /** Adds a field and keeps a field that already has the same name. */
+    void addUniqueField(String key, Object value) {
+        String name = key;
+        for (int i = 2; decodedData.containsKey(name); i++) {
+            name = key + "_" + i;
+        }
+        decodedData.put(name, value);
+    }
+
+    /** Records why a part of the frame was not checked. */
+    void noteNotChecked(String reason) {
+        Object old = decodedData.get(NOT_CHECKED_FIELD);
+        decodedData.put(NOT_CHECKED_FIELD, old == null ? reason : old + "; " + reason);
+    }
+
+    /**
+     * Returns a small copy that holds only the data for a rule check and an alert. The store uses
+     * it for a queued check of a message that it removed.
+     */
+    public BlazorPackMessage ruleCopy() {
+        BlazorPackMessage copy = new BlazorPackMessage();
+        copy.messageType = messageType;
+        copy.messageId = messageId;
+        copy.timestamp = timestamp;
+        copy.outgoing = outgoing;
+        copy.fixedRuleInput = ruleInput();
+        return copy;
     }
 
     /**
@@ -404,33 +464,19 @@ public class BlazorPackMessage {
         if (!decodedData.isEmpty()) {
             json.append("  \"data\": {\n");
             List<String> keys = new ArrayList<>(decodedData.keySet());
+            // The note comes first, so that a cut text still shows it.
+            if (keys.remove(NOT_CHECKED_FIELD)) {
+                keys.add(0, NOT_CHECKED_FIELD);
+            }
             for (int i = 0; i < keys.size(); i++) {
-                String key = keys.get(i);
-                Object value = decodedData.get(key);
-                json.append("    \"").append(DecoderUtils.escapeJson(key)).append("\": ");
-
-                if (value instanceof String) {
-                    json.append("\"").append(DecoderUtils.escapeJson((String) value)).append("\"");
-                } else if (value instanceof Number) {
-                    json.append(value);
-                } else if (value instanceof Boolean) {
-                    json.append(value);
-                } else if (value instanceof Map) {
-                    json.append(mapToJson((Map<?, ?>) value, 6));
-                } else if (value instanceof List) {
-                    json.append(listToJson((List<?>) value, 6));
-                } else if (value instanceof byte[]) {
-                    json.append("\"")
-                            .append(DecoderUtils.truncateHex((byte[]) value, MAX_HEX_DISPLAY))
-                            .append("\"");
-                } else if (value == null) {
-                    json.append("null");
-                } else {
-                    json.append("\"")
-                            .append(DecoderUtils.escapeJson(value.toString()))
-                            .append("\"");
+                if (json.length() >= MAX_JSON_CHARS) {
+                    json.append("    \"crimson-truncated\": true\n");
+                    break;
                 }
-
+                String key = keys.get(i);
+                appendString(json.append("    "), key, MAX_JSON_CHARS);
+                json.append(": ");
+                appendJsonValue(json, decodedData.get(key), 4, MAX_JSON_CHARS);
                 if (i < keys.size() - 1) {
                     json.append(",");
                 }
@@ -444,9 +490,12 @@ public class BlazorPackMessage {
             if (needComma) json.append(",");
             json.append("\n  \"references\": [\n");
             for (int i = 0; i < references.size(); i++) {
-                json.append("    \"")
-                        .append(DecoderUtils.escapeJson(references.get(i)))
-                        .append("\"");
+                if (json.length() >= 2 * MAX_JSON_CHARS) {
+                    appendString(json.append("    "), CUT, Integer.MAX_VALUE);
+                    json.append("\n");
+                    break;
+                }
+                appendString(json.append("    "), references.get(i), 2 * MAX_JSON_CHARS);
                 if (i < references.size() - 1) {
                     json.append(",");
                 }
@@ -489,7 +538,7 @@ public class BlazorPackMessage {
         if (persistedJson != null) {
             return decodedPartOfPersistedJson();
         }
-        return decodedJsonOf(decodedData.keySet(), references);
+        return decodedJsonOf(decodedData.keySet(), references, MAX_JSON_CHARS);
     }
 
     private static final java.util.regex.Pattern BATCH_PREFIX =
@@ -500,12 +549,50 @@ public class BlazorPackMessage {
             java.util.regex.Pattern.compile("\n    \"(msg[0-9]+_)?");
 
     /**
+     * Returns the texts that the rules read. Each message of a batched frame has its own text.
+     * A frame has one total limit. Short texts stay complete and long texts share the rest.
+     */
+    public RuleInput ruleInput() {
+        if (fixedRuleInput != null) {
+            return fixedRuleInput;
+        }
+        // One more character than the limit shows that a text is too long.
+        List<String> parts = toDecodedJsonParts(MAX_RULE_PART + 1);
+        int[] sizes = new int[parts.size()];
+        for (int i = 0; i < sizes.length; i++) {
+            sizes[i] = Math.min(parts.get(i).length(), MAX_RULE_PART);
+        }
+        java.util.Arrays.sort(sizes);
+        int level = MAX_RULE_PART;
+        int left = MAX_RULE_FRAME;
+        for (int i = 0; i < sizes.length; i++) {
+            if ((long) sizes[i] * (sizes.length - i) > left) {
+                level = left / (sizes.length - i);
+                break;
+            }
+            left -= sizes[i];
+        }
+        boolean cut = false;
+        List<String> texts = new ArrayList<>(parts.size());
+        for (String part : parts) {
+            if (part.length() > level) {
+                cut = true;
+                texts.add(part.substring(0, level));
+            } else {
+                texts.add(part);
+            }
+        }
+        return new RuleInput(texts, cut);
+    }
+
+    /**
      * Returns the decoded JSON in parts. Each message of a batched frame has its own part. The
-     * references have their own part. The regex rules give each part its own length limit.
+     * references have their own part.
      *
+     * @param limit the length at which a part stops
      * @return the parts, not empty
      */
-    public List<String> toDecodedJsonParts() {
+    private List<String> toDecodedJsonParts(int limit) {
         Map<String, List<String>> groups = new LinkedHashMap<>();
         List<String> parts = new ArrayList<>();
         if (persistedJson != null) {
@@ -520,7 +607,7 @@ public class BlazorPackMessage {
                     groups.computeIfAbsent(group, k -> new ArrayList<>())
                             .add(data.substring(from, field.start()));
                 }
-                group = field.group(1) == null ? "" : field.group(1);
+                group = groupName(groups, field.group(1) == null ? "" : field.group(1));
                 from = field.start();
             }
             if (group != null) {
@@ -537,32 +624,47 @@ public class BlazorPackMessage {
         }
         for (String key : decodedData.keySet()) {
             java.util.regex.Matcher prefix = BATCH_PREFIX.matcher(key);
-            groups.computeIfAbsent(prefix.find() ? prefix.group() : "", k -> new ArrayList<>())
-                    .add(key);
+            String group = groupName(groups, prefix.find() ? prefix.group() : "");
+            groups.computeIfAbsent(group, k -> new ArrayList<>()).add(key);
         }
-        groups.values().forEach(keys -> parts.add(decodedJsonOf(keys, List.of())));
+        groups.values().forEach(keys -> parts.add(decodedJsonOf(keys, List.of(), limit)));
         if (!references.isEmpty() || parts.isEmpty()) {
-            parts.add(decodedJsonOf(List.of(), references));
+            parts.add(decodedJsonOf(List.of(), references, limit));
         }
         return parts;
     }
 
+    /** Returns the group of a field. Above the part limit, fields go to the first group. */
+    private static String groupName(Map<String, List<String>> groups, String name) {
+        if (groups.size() < MAX_RULE_PARTS || groups.containsKey(name)) {
+            return name;
+        }
+        return groups.keySet().iterator().next();
+    }
+
     /** Builds the rule input JSON from the given data fields and references. */
-    private String decodedJsonOf(java.util.Collection<String> keys, List<String> refs) {
+    private String decodedJsonOf(
+            java.util.Collection<String> keys, List<String> refs, int limit) {
         StringBuilder json = new StringBuilder();
         json.append("{");
 
         boolean first = true;
         for (String key : keys) {
-            if (isRawKey(key)) {
+            Object value = decodedData.get(key);
+            if (isRawField(key, value)) {
                 continue;
             }
             if (!first) {
                 json.append(",");
             }
             first = false;
-            json.append("\n  \"").append(DecoderUtils.escapeJson(key)).append("\": ");
-            appendDecodedJsonValue(json, decodedData.get(key), 4);
+            if (json.length() >= limit) {
+                json.append("\n  \"crimson-truncated\": true");
+                break;
+            }
+            appendString(json.append("\n  "), key, limit);
+            json.append(": ");
+            appendDecodedJsonValue(json, value, 4, limit);
         }
         boolean hasDataFields = !first;
 
@@ -572,7 +674,12 @@ public class BlazorPackMessage {
             }
             json.append("\n  \"references\": [\n");
             for (int i = 0; i < refs.size(); i++) {
-                json.append("    \"").append(DecoderUtils.escapeJson(refs.get(i))).append("\"");
+                if (json.length() >= limit) {
+                    appendString(json.append("    "), CUT, Integer.MAX_VALUE);
+                    json.append("\n");
+                    break;
+                }
+                appendString(json.append("    "), refs.get(i), limit);
                 if (i < refs.size() - 1) {
                     json.append(",");
                 }
@@ -587,6 +694,20 @@ public class BlazorPackMessage {
         return json.toString();
     }
 
+    /** Appends a quoted string. A string that passes the limit is cut and gets a marker. */
+    private static void appendString(StringBuilder sb, String text, int limit) {
+        int room = Math.max(0, limit - sb.length());
+        sb.append('"');
+        if (text.length() > room) {
+            sb.append(DecoderUtils.escapeJson(text.substring(0, room)))
+                    .append("... ")
+                    .append(CUT);
+        } else {
+            sb.append(DecoderUtils.escapeJson(text));
+        }
+        sb.append('"');
+    }
+
     /** Returns the data and references parts of the saved JSON, without raw binary fields. */
     private String decodedPartOfPersistedJson() {
         StringBuilder result = new StringBuilder("{");
@@ -596,16 +717,27 @@ public class BlazorPackMessage {
         return removeRawFields(text);
     }
 
-    /** Returns true for a raw data field, also with a batch prefix. */
-    private static boolean isRawKey(String key) {
-        return RAW_DATA_KEYS.contains(key.replaceFirst("^msg[0-9]+_", ""));
+    /** A long hex text. The decoder makes such a text from binary data. */
+    private static final java.util.regex.Pattern HEX_DUMP =
+            java.util.regex.Pattern.compile("(?:[0-9a-f]{2}){16,}+");
+
+    /**
+     * Returns true for a raw data field that the rules skip, also with a batch prefix. Only a
+     * number or a hex dump is raw data. The rules read other values in these fields.
+     */
+    private static boolean isRawField(String key, Object value) {
+        return RAW_DATA_KEYS.contains(key.replaceFirst("^msg[0-9]+_", ""))
+                && (value instanceof Number
+                        || value instanceof byte[]
+                        || value instanceof String text && HEX_DUMP.matcher(text).matches());
     }
 
     private static final java.util.regex.Pattern RAW_FIELD =
             java.util.regex.Pattern.compile(
-                    "\n    \"(?:msg[0-9]+_)?(?:arg_4_1|arg_4_0|messagePackData|rawPayload)\": ");
+                    "\n    \"(?:msg[0-9]+_)?(?:arg_4_1|arg_4_0|messagePackData|rawPayload)\": "
+                            + "(?=-?[0-9]|\"(?:[0-9a-f]{2}){16,}+\")");
 
-    /** Removes raw fields. Their values can be one line, a list or a map. */
+    /** Removes raw fields from the saved JSON. */
     private static String removeRawFields(String text) {
         java.util.regex.Matcher matcher = RAW_FIELD.matcher(text);
         int from = 0;
@@ -684,126 +816,97 @@ public class BlazorPackMessage {
 
     /**
      * Appends a JSON value for regex matching, recursing into maps and lists but skipping raw
-     * binary data and replacing byte arrays with a placeholder.
+     * binary data and replacing byte arrays with a placeholder. It stops at the limit.
      */
-    private void appendDecodedJsonValue(StringBuilder sb, Object value, int indent) {
-        if (value instanceof String) {
-            sb.append("\"").append(DecoderUtils.escapeJson((String) value)).append("\"");
-        } else if (value instanceof Number) {
-            sb.append(value);
-        } else if (value instanceof Boolean) {
-            sb.append(value);
-        } else if (value instanceof Map) {
-            sb.append(mapToDecodedJson((Map<?, ?>) value, indent));
-        } else if (value instanceof List) {
-            sb.append(listToDecodedJson((List<?>) value, indent));
-        } else if (value instanceof byte[]) {
+    private static void appendDecodedJsonValue(
+            StringBuilder sb, Object value, int indent, int limit) {
+        if (value instanceof byte[]) {
             sb.append("\"[binary data]\"");
-        } else if (value == null) {
-            sb.append("null");
+        } else if (value instanceof Map<?, ?> map) {
+            appendMap(sb, map, indent, limit, true);
+        } else if (value instanceof List<?> list) {
+            appendList(sb, list, indent, limit, true);
         } else {
-            sb.append("\"").append(DecoderUtils.escapeJson(value.toString())).append("\"");
+            appendScalar(sb, value, limit);
         }
     }
 
-    private String mapToDecodedJson(Map<?, ?> map, int indent) {
-        StringBuilder sb = new StringBuilder();
+    /** Appends a JSON value for display and export. It stops at the limit. */
+    private static void appendJsonValue(StringBuilder sb, Object value, int indent, int limit) {
+        if (value instanceof byte[] bytes) {
+            sb.append("\"")
+                    .append(DecoderUtils.truncateHex(bytes, MAX_HEX_DISPLAY))
+                    .append("\"");
+        } else if (value instanceof Map<?, ?> map) {
+            appendMap(sb, map, indent + 2, limit, false);
+        } else if (value instanceof List<?> list) {
+            appendList(sb, list, indent + 2, limit, false);
+        } else {
+            appendScalar(sb, value, limit);
+        }
+    }
+
+    private static void appendScalar(StringBuilder sb, Object value, int limit) {
+        if (value instanceof Number || value instanceof Boolean) {
+            sb.append(value);
+        } else if (value == null) {
+            sb.append("null");
+        } else {
+            appendString(sb, value.toString(), limit);
+        }
+    }
+
+    private static void appendMap(
+            StringBuilder sb, Map<?, ?> map, int indent, int limit, boolean forRules) {
         sb.append("{");
-        List<?> keys = new ArrayList<>(map.keySet());
         boolean first = true;
-        for (Object key : keys) {
-            Object value = map.get(key);
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
             if (!first) {
                 sb.append(",");
             }
             first = false;
-            sb.append("\n")
-                    .append(" ".repeat(indent))
-                    .append("\"")
-                    .append(DecoderUtils.escapeJson(String.valueOf(key)))
-                    .append("\": ");
-            appendDecodedJsonValue(sb, value, indent + 2);
+            sb.append("\n").append(" ".repeat(indent));
+            if (sb.length() >= limit) {
+                sb.append("\"crimson-truncated\": true");
+                break;
+            }
+            appendString(sb, String.valueOf(entry.getKey()), limit);
+            sb.append(": ");
+            if (forRules) {
+                appendDecodedJsonValue(sb, entry.getValue(), indent + 2, limit);
+            } else {
+                appendJsonValue(sb, entry.getValue(), indent, limit);
+            }
         }
-        if (!keys.isEmpty()) {
+        if (!first || !forRules) {
             sb.append("\n").append(" ".repeat(indent - 2));
         }
         sb.append("}");
-        return sb.toString();
     }
 
-    private String listToDecodedJson(List<?> list, int indent) {
-        StringBuilder sb = new StringBuilder();
+    private static void appendList(
+            StringBuilder sb, List<?> list, int indent, int limit, boolean forRules) {
         sb.append("[");
-        for (int i = 0; i < list.size(); i++) {
-            Object value = list.get(i);
-            if (i > 0) {
+        boolean first = true;
+        for (Object value : list) {
+            if (!first) {
                 sb.append(",");
             }
+            first = false;
             sb.append("\n").append(" ".repeat(indent));
-            appendDecodedJsonValue(sb, value, indent + 2);
+            if (sb.length() >= limit) {
+                appendString(sb, CUT, Integer.MAX_VALUE);
+                break;
+            }
+            if (forRules) {
+                appendDecodedJsonValue(sb, value, indent + 2, limit);
+            } else {
+                appendJsonValue(sb, value, indent, limit);
+            }
         }
-        if (!list.isEmpty()) {
+        if (!first || !forRules) {
             sb.append("\n").append(" ".repeat(indent - 2));
         }
         sb.append("]");
-        return sb.toString();
-    }
-
-    private String mapToJson(Map<?, ?> map, int indent) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("{");
-        List<?> keys = new ArrayList<>(map.keySet());
-        for (int i = 0; i < keys.size(); i++) {
-            Object key = keys.get(i);
-            Object value = map.get(key);
-            sb.append("\n")
-                    .append(" ".repeat(indent))
-                    .append("\"")
-                    .append(DecoderUtils.escapeJson(String.valueOf(key)))
-                    .append("\": ");
-            appendJsonValue(sb, value, indent);
-            if (i < keys.size() - 1) {
-                sb.append(",");
-            }
-        }
-        sb.append("\n").append(" ".repeat(indent - 2)).append("}");
-        return sb.toString();
-    }
-
-    private String listToJson(List<?> list, int indent) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("[");
-        for (int i = 0; i < list.size(); i++) {
-            Object value = list.get(i);
-            sb.append("\n").append(" ".repeat(indent));
-            appendJsonValue(sb, value, indent);
-            if (i < list.size() - 1) {
-                sb.append(",");
-            }
-        }
-        sb.append("\n").append(" ".repeat(indent - 2)).append("]");
-        return sb.toString();
-    }
-
-    private void appendJsonValue(StringBuilder sb, Object value, int indent) {
-        if (value instanceof String) {
-            sb.append("\"").append(DecoderUtils.escapeJson((String) value)).append("\"");
-        } else if (value instanceof Number) {
-            sb.append(value);
-        } else if (value instanceof Boolean) {
-            sb.append(value);
-        } else if (value instanceof Map) {
-            sb.append(mapToJson((Map<?, ?>) value, indent + 2));
-        } else if (value instanceof List) {
-            sb.append(listToJson((List<?>) value, indent + 2));
-        } else if (value instanceof byte[]) {
-            sb.append("\"")
-                    .append(DecoderUtils.truncateHex((byte[]) value, MAX_HEX_DISPLAY))
-                    .append("\"");
-        } else if (value == null) {
-            sb.append("null");
-        } else {
-            sb.append("\"").append(DecoderUtils.escapeJson(value.toString())).append("\"");
-        }
     }
 }

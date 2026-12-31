@@ -100,11 +100,41 @@ public class MessagePackDecoder {
     public Object decode(byte[] data) {
         try {
             ByteBuffer buffer = ByteBuffer.wrap(data);
-            return decodeValue(buffer, 0);
+            return decodeValue(buffer, 0, new FrameBudget());
         } catch (Exception e) {
             LOGGER.debug("Failed to decode MessagePack: {}", e.getMessage());
             return null;
         }
+    }
+
+    /**
+     * Decodes all values of one length-prefixed message. An error gives an empty list.
+     *
+     * @param data the bytes of the message
+     * @param budget the value limit of the frame
+     */
+    List<Object> decodeSequence(byte[] data, FrameBudget budget) {
+        List<Object> results = new ArrayList<>();
+        try {
+            ByteBuffer buffer = ByteBuffer.wrap(data);
+            while (buffer.hasRemaining()) {
+                // The first value is the message. More values use the budget.
+                if (!results.isEmpty() && !budget.take()) {
+                    break;
+                }
+                int posBefore = buffer.position();
+                Object value = decodeValue(buffer, 0, budget);
+                if (value == null && buffer.position() == posBefore) {
+                    budget.noteCut();
+                    break;
+                }
+                results.add(value == NULL_SENTINEL ? null : value);
+            }
+        } catch (Exception e) {
+            LOGGER.debug("Failed to decode MessagePack: {}", e.getMessage());
+            return new ArrayList<>();
+        }
+        return results;
     }
 
     /**
@@ -122,18 +152,28 @@ public class MessagePackDecoder {
      * @return List of all decoded top-level values
      */
     public List<Object> decodeAll(byte[] data) {
+        return decodeAll(data, new FrameBudget());
+    }
+
+    /** Decodes all top-level values within the value limit of the frame. */
+    List<Object> decodeAll(byte[] data, FrameBudget budget) {
+        budget.startMessage();
         List<Object> results = new ArrayList<>();
         try {
             ByteBuffer buffer = ByteBuffer.wrap(data);
             while (buffer.hasRemaining() && results.size() < MAX_TOP_LEVEL_VALUES) {
                 int posBefore = buffer.position();
-                Object value = decodeValue(buffer, 0);
+                Object value = decodeValue(buffer, 0, budget);
                 if (value == null && buffer.position() == posBefore) {
                     // No progress made — true decode failure, stop
                     break;
                 }
                 // Convert sentinel back to null for consumers
                 results.add(value == NULL_SENTINEL ? null : value);
+            }
+            // Bytes that stay unread are not checked.
+            if (buffer.hasRemaining()) {
+                budget.noteCut();
             }
         } catch (Exception e) {
             LOGGER.debug("Failed to decode MessagePack stream: {}", e.getMessage());
@@ -147,7 +187,7 @@ public class MessagePackDecoder {
             LOGGER.debug(
                     "No SignalR hub message found in {} results, attempting prefix skip",
                     results.size());
-            List<Object> retry = trySkipPrefix(data);
+            List<Object> retry = trySkipPrefix(data, budget);
             if (retry != null && !retry.isEmpty() && hasListElement(retry)) {
                 return retry;
             }
@@ -186,7 +226,7 @@ public class MessagePackDecoder {
      *
      * <p>Uses ByteBuffer slicing to avoid copying the remaining data into a new array.
      */
-    private List<Object> trySkipPrefix(byte[] data) {
+    private List<Object> trySkipPrefix(byte[] data, FrameBudget budget) {
         ByteBuffer wrapped = ByteBuffer.wrap(data);
         for (int skip = 1; skip <= Math.min(5, data.length - 1); skip++) {
             int nextByte = data[skip] & 0xFF;
@@ -202,7 +242,7 @@ public class MessagePackDecoder {
                     List<Object> results = new ArrayList<>();
                     while (buffer.hasRemaining() && results.size() < MAX_TOP_LEVEL_VALUES) {
                         int posBefore = buffer.position();
-                        Object value = decodeValue(buffer, 0);
+                        Object value = decodeValue(buffer, 0, budget);
                         if (value == null && buffer.position() == posBefore) break;
                         results.add(value == NULL_SENTINEL ? null : value);
                     }
@@ -220,16 +260,9 @@ public class MessagePackDecoder {
         return null;
     }
 
-    private Object decodeValue(ByteBuffer buffer, int depth) {
+    private Object decodeValue(ByteBuffer buffer, int depth, FrameBudget budget) {
         if (!buffer.hasRemaining()) {
             return null;
-        }
-
-        if (depth > MAX_DEPTH) {
-            // Skip the complete value, so that the values after it stay.
-            LOGGER.warn("MessagePack decode exceeded max depth {}", MAX_DEPTH);
-            skipValue(buffer);
-            return TRUNCATED_PREFIX + "depth]";
         }
 
         int b = buffer.get() & 0xFF;
@@ -248,19 +281,19 @@ public class MessagePackDecoder {
         if ((b & 0xe0) == 0xa0) {
             // fixstr (0xa0 - 0xbf)
             int length = b & 0x1f;
-            return decodeString(buffer, length);
+            return decodeString(buffer, length, budget);
         }
 
         if ((b & 0xf0) == 0x90) {
             // fixarray (0x90 - 0x9f)
             int size = b & 0x0f;
-            return decodeArray(buffer, size, depth + 1);
+            return decodeArray(buffer, size, depth + 1, budget);
         }
 
         if ((b & 0xf0) == 0x80) {
             // fixmap (0x80 - 0x8f)
             int size = b & 0x0f;
-            return decodeMap(buffer, size, depth + 1);
+            return decodeMap(buffer, size, depth + 1, budget);
         }
 
         // Variable formats
@@ -273,11 +306,11 @@ public class MessagePackDecoder {
                 return true;
 
             case BIN8:
-                return decodeBinary(buffer, readUInt8(buffer));
+                return decodeBinary(buffer, readUInt8(buffer), budget);
             case BIN16:
-                return decodeBinary(buffer, readUInt16(buffer));
+                return decodeBinary(buffer, readUInt16(buffer), budget);
             case BIN32:
-                return decodeBinary(buffer, readUInt32(buffer));
+                return decodeBinary(buffer, readUInt32(buffer), budget);
 
             case FLOAT32:
                 if (buffer.remaining() < 4) {
@@ -340,39 +373,39 @@ public class MessagePackDecoder {
                 return buffer.getLong();
 
             case EXT8:
-                return decodeExtension(buffer, readUInt8(buffer));
+                return decodeExtension(buffer, readUInt8(buffer), budget);
             case EXT16:
-                return decodeExtension(buffer, readUInt16(buffer));
+                return decodeExtension(buffer, readUInt16(buffer), budget);
             case EXT32:
-                return decodeExtension(buffer, readUInt32(buffer));
+                return decodeExtension(buffer, readUInt32(buffer), budget);
 
             case FIXEXT1:
-                return decodeExtension(buffer, 1);
+                return decodeExtension(buffer, 1, budget);
             case FIXEXT2:
-                return decodeExtension(buffer, 2);
+                return decodeExtension(buffer, 2, budget);
             case FIXEXT4:
-                return decodeExtension(buffer, 4);
+                return decodeExtension(buffer, 4, budget);
             case FIXEXT8:
-                return decodeExtension(buffer, 8);
+                return decodeExtension(buffer, 8, budget);
             case FIXEXT16:
-                return decodeExtension(buffer, 16);
+                return decodeExtension(buffer, 16, budget);
 
             case STR8:
-                return decodeString(buffer, readUInt8(buffer));
+                return decodeString(buffer, readUInt8(buffer), budget);
             case STR16:
-                return decodeString(buffer, readUInt16(buffer));
+                return decodeString(buffer, readUInt16(buffer), budget);
             case STR32:
-                return decodeString(buffer, readUInt32(buffer));
+                return decodeString(buffer, readUInt32(buffer), budget);
 
             case ARRAY16:
-                return decodeArray(buffer, readUInt16(buffer), depth + 1);
+                return decodeArray(buffer, readUInt16(buffer), depth + 1, budget);
             case ARRAY32:
-                return decodeArray(buffer, readUInt32(buffer), depth + 1);
+                return decodeArray(buffer, readUInt32(buffer), depth + 1, budget);
 
             case MAP16:
-                return decodeMap(buffer, readUInt16(buffer), depth + 1);
+                return decodeMap(buffer, readUInt16(buffer), depth + 1, budget);
             case MAP32:
-                return decodeMap(buffer, readUInt32(buffer), depth + 1);
+                return decodeMap(buffer, readUInt32(buffer), depth + 1, budget);
 
             default:
                 LOGGER.warn("Unknown MessagePack format: 0x{}", Integer.toHexString(b));
@@ -382,6 +415,9 @@ public class MessagePackDecoder {
 
     /** The start of the text that replaces a value that is too large or cut. */
     static final String TRUNCATED_PREFIX = "[crimson-truncated ";
+
+    /** The text that replaces values below the depth limit. */
+    private static final String DEPTH_CUT = TRUNCATED_PREFIX + "depth]";
 
     private static String truncatedMarker(int length) {
         return TRUNCATED_PREFIX + length + " bytes]";
@@ -433,12 +469,13 @@ public class MessagePackDecoder {
         }
     }
 
-    private String decodeString(ByteBuffer buffer, int length) {
+    private String decodeString(ByteBuffer buffer, int length, FrameBudget budget) {
         if (length <= 0) {
             return "";
         }
         if (length > buffer.remaining() || length > MAX_STRING_LENGTH) {
             skip(buffer, length);
+            budget.noteCut();
             return truncatedMarker(length);
         }
         byte[] strBytes = new byte[length];
@@ -446,12 +483,13 @@ public class MessagePackDecoder {
         return new String(strBytes, StandardCharsets.UTF_8);
     }
 
-    private Object decodeBinary(ByteBuffer buffer, int length) {
+    private Object decodeBinary(ByteBuffer buffer, int length, FrameBudget budget) {
         if (length <= 0) {
             return new byte[0];
         }
         if (length > buffer.remaining() || length > MAX_BINARY_LENGTH) {
             skip(buffer, length);
+            budget.noteCut();
             return truncatedMarker(length);
         }
         byte[] data = new byte[length];
@@ -459,16 +497,23 @@ public class MessagePackDecoder {
         return data;
     }
 
-    private List<Object> decodeArray(ByteBuffer buffer, int size, int depth) {
+    private List<Object> decodeArray(ByteBuffer buffer, int size, int depth, FrameBudget budget) {
+        List<Object> list = new ArrayList<>(Math.max(0, Math.min(size, 64)));
+        // The children are too deep. Skip all of them and keep one marker.
+        if (depth > MAX_DEPTH && size > 0) {
+            budget.noteCut();
+            skipValues(buffer, size);
+            list.add(DEPTH_CUT);
+            return list;
+        }
         int limit = Math.min(size, MAX_COLLECTION_SIZE);
-        List<Object> list = new ArrayList<>(Math.min(limit, 64));
         int i = 0;
         for (; i < limit; i++) {
-            if (!buffer.hasRemaining()) {
+            if (!buffer.hasRemaining() || !budget.take()) {
                 break;
             }
             int posBefore = buffer.position();
-            Object value = decodeValue(buffer, depth);
+            Object value = decodeValue(buffer, depth, budget);
             if (value == null && buffer.position() == posBefore) {
                 break; // No progress — true failure
             }
@@ -476,29 +521,36 @@ public class MessagePackDecoder {
         }
         // Mark the missing items. The marker stops a resend of a cut packet.
         if (i < size) {
-            LOGGER.warn("Array of {} items was cut to {}", size, i);
+            budget.noteCut();
+            LOGGER.debug("Array of {} items was cut to {}", size, i);
             list.add(TRUNCATED_PREFIX + (size - i) + " items]");
-            for (long rest = i; rest < size && buffer.hasRemaining(); rest++) {
-                skipValue(buffer);
-            }
+            skipValues(buffer, (long) size - i);
         }
         return list;
     }
 
-    private Map<String, Object> decodeMap(ByteBuffer buffer, int size, int depth) {
+    private Map<String, Object> decodeMap(
+            ByteBuffer buffer, int size, int depth, FrameBudget budget) {
+        Map<String, Object> map = new LinkedHashMap<>(Math.max(0, Math.min(size, 64)) * 2);
+        // The children are too deep. Skip all of them and keep one marker.
+        if (depth > MAX_DEPTH && size > 0) {
+            budget.noteCut();
+            skipValues(buffer, 2L * size);
+            map.put("crimson-truncated", DEPTH_CUT);
+            return map;
+        }
         int limit = Math.min(size, MAX_COLLECTION_SIZE);
-        Map<String, Object> map = new LinkedHashMap<>(Math.min(limit * 2, 128));
         int i = 0;
         for (; i < limit; i++) {
-            if (!buffer.hasRemaining()) {
+            if (!buffer.hasRemaining() || !budget.take()) {
                 break;
             }
             int posBefore = buffer.position();
-            Object key = decodeValue(buffer, depth);
+            Object key = decodeValue(buffer, depth, budget);
             if (key == null && buffer.position() == posBefore) {
                 break; // No progress — true failure
             }
-            Object value = decodeValue(buffer, depth);
+            Object value = decodeValue(buffer, depth, budget);
             key = key == NULL_SENTINEL ? null : key;
             value = value == NULL_SENTINEL ? null : value;
             if (key instanceof String) {
@@ -509,20 +561,27 @@ public class MessagePackDecoder {
         }
         // Mark the missing entries. The marker stops a resend of a cut packet.
         if (i < size) {
-            LOGGER.warn("Map of {} entries was cut to {}", size, i);
+            budget.noteCut();
+            LOGGER.debug("Map of {} entries was cut to {}", size, i);
             map.put("crimson-truncated", TRUNCATED_PREFIX + (size - i) + " entries]");
-            for (long rest = 2L * i; rest < 2L * size && buffer.hasRemaining(); rest++) {
-                skipValue(buffer);
-            }
+            skipValues(buffer, 2L * (size - i));
         }
         return map;
+    }
+
+    /** Moves past a number of complete values. */
+    private void skipValues(ByteBuffer buffer, long count) {
+        for (long i = 0; i < count && buffer.hasRemaining(); i++) {
+            skipValue(buffer);
+        }
     }
 
     /**
      * Decodes an extension: one type byte, then the data. The length does not count the type byte.
      * The result keeps both, so that a resend gives the same bytes.
      */
-    private Map<String, Object> decodeExtension(ByteBuffer buffer, int length) {
+    private Map<String, Object> decodeExtension(
+            ByteBuffer buffer, int length, FrameBudget budget) {
         Map<String, Object> result = new LinkedHashMap<>();
         if (!buffer.hasRemaining()) {
             result.put("error", "Insufficient data for extension type");
@@ -532,6 +591,7 @@ public class MessagePackDecoder {
         result.put("$ext", type);
         if (length < 0 || length > buffer.remaining() || length > MAX_BINARY_LENGTH) {
             skip(buffer, Math.max(0, length));
+            budget.noteCut();
             result.put("$hex", truncatedMarker(length));
             return result;
         }
@@ -586,23 +646,50 @@ public class MessagePackDecoder {
      * @return a JSON-formatted string representation
      */
     public String toJsonString(Object obj) {
-        if (obj == null) {
-            return "null";
-        } else if (obj instanceof String) {
-            return "\"" + DecoderUtils.escapeJson((String) obj) + "\"";
-        } else if (obj instanceof Number) {
-            return obj.toString();
-        } else if (obj instanceof Boolean) {
-            return obj.toString();
-        } else if (obj instanceof Map) {
-            return mapToJson((Map<?, ?>) obj);
-        } else if (obj instanceof List) {
-            return listToJson((List<?>) obj);
-        } else if (obj instanceof byte[]) {
-            // Use {"$bin": "hexstring"} format for binary data so it round-trips correctly
-            return "{\"$bin\":\"" + DecoderUtils.bytesToHex((byte[]) obj) + "\"}";
+        return toJsonString(obj, DecoderUtils.MAX_PAYLOAD_SIZE);
+    }
+
+    /**
+     * Writes a value with a length limit. A cut text is not valid JSON, so a resend refuses it.
+     */
+    String toJsonString(Object obj, int limit) {
+        StringBuilder out = new StringBuilder();
+        write(out, obj, limit);
+        if (out.length() <= limit) {
+            return out.toString();
         }
-        return "\"" + obj.toString() + "\"";
+        return out.substring(0, limit) + "... " + TRUNCATED_PREFIX + "output]";
+    }
+
+    private void write(StringBuilder out, Object obj, int limit) {
+        // Stop as soon as the text is too long.
+        if (out.length() > limit) {
+            return;
+        }
+        int room = limit - out.length() + 1;
+        if (obj == null) {
+            out.append("null");
+        } else if (obj instanceof String text) {
+            writeString(out, text, room);
+        } else if (obj instanceof Number || obj instanceof Boolean) {
+            out.append(obj);
+        } else if (obj instanceof Map) {
+            writeMap(out, (Map<?, ?>) obj, limit);
+        } else if (obj instanceof List) {
+            writeList(out, (List<?>) obj, limit);
+        } else if (obj instanceof byte[] bytes) {
+            // Use {"$bin": "hexstring"} format for binary data so it round-trips correctly
+            byte[] part =
+                    bytes.length > room ? java.util.Arrays.copyOf(bytes, room) : bytes;
+            out.append("{\"$bin\":\"").append(DecoderUtils.bytesToHex(part)).append("\"}");
+        } else {
+            writeString(out, obj.toString(), room);
+        }
+    }
+
+    private static void writeString(StringBuilder out, String text, int room) {
+        String part = text.length() > room ? text.substring(0, room) : text;
+        out.append('"').append(DecoderUtils.escapeJson(part)).append('"');
     }
 
     /** A key that the encoder reads as a tag, with any number of escape signs. */
@@ -616,38 +703,43 @@ public class MessagePackDecoder {
                 && map.get("$hex") instanceof String;
     }
 
-    private String mapToJson(Map<?, ?> map) {
+    private void writeMap(StringBuilder out, Map<?, ?> map, int limit) {
         // An application map can use a tag name. Add one sign, so the encoder keeps the map.
         boolean escape = map.size() <= 2 && !isExtension(map);
-        StringBuilder sb = new StringBuilder("{");
+        out.append('{');
         boolean first = true;
         for (Map.Entry<?, ?> entry : map.entrySet()) {
+            if (out.length() > limit) {
+                return;
+            }
             if (!first) {
-                sb.append(", ");
+                out.append(", ");
             }
             first = false;
             String key = String.valueOf(entry.getKey());
             if (escape && TAG_KEY.matcher(key).matches()) {
                 key = "$" + key;
             }
-            sb.append("\"")
-                    .append(DecoderUtils.escapeJson(key))
-                    .append("\": ")
-                    .append(toJsonString(entry.getValue()));
+            writeString(out, key, limit - out.length() + 1);
+            out.append(": ");
+            write(out, entry.getValue(), limit);
         }
-        return sb.append("}").toString();
+        out.append('}');
     }
 
-    private String listToJson(List<?> list) {
-        StringBuilder sb = new StringBuilder("[");
+    private void writeList(StringBuilder out, List<?> list, int limit) {
+        out.append('[');
         boolean first = true;
         for (Object item : list) {
+            if (out.length() > limit) {
+                return;
+            }
             if (!first) {
-                sb.append(", ");
+                out.append(", ");
             }
             first = false;
-            sb.append(toJsonString(item));
+            write(out, item, limit);
         }
-        return sb.append("]").toString();
+        out.append(']');
     }
 }

@@ -118,3 +118,55 @@ spotless {
         )
     }
 }
+
+// Optional MCP support. ZAP loads it only when the MCP add-on is present.
+// The MCP add-on file: the property, then the ZAP home, then the copy beside Crimson Assist.
+val mcpAddonJar =
+    listOfNotNull(
+        providers.gradleProperty("mcpAddonJar").orNull,
+        "${System.getProperty("user.home")}/.ZAP/plugin/mcp-alpha-0.5.0.zap",
+        "../crimsonassist/libs/mcp-alpha-0.5.0.zap",
+    ).map { file(it) }.let { files -> files.firstOrNull { it.isFile } ?: files.last() }
+
+if (mcpAddonJar.isFile) {
+    zapAddOn {
+        manifest {
+            extensions {
+                register("com.crimsonwall.crimsonblazordecoder.mcp.ExtensionCrimsonBlazorDecoderMcp") {
+                    classnames {
+                        allowed.set(listOf("com.crimsonwall.crimsonblazordecoder.mcp"))
+                    }
+                    dependencies {
+                        addOns {
+                            register("mcp") {
+                                version.set(">= 0.5.0")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dependencies {
+        "compileOnly"(files(mcpAddonJar))
+    }
+} else {
+    logger.warn("MCP tools are NOT in this build. Use -PmcpAddonJar=<path of the mcp add-on file>.")
+    sourceSets.named("main") {
+        java.exclude("com/crimsonwall/crimsonblazordecoder/mcp/**")
+    }
+}
+
+// The zaproxy plugin also checks the format of each properties file. Gradle caches and build
+// output of each level are not source, for example buildSrc/.gradle in a fresh copy.
+spotless {
+    format("properties") {
+        targetExclude(
+            "**/Messages_*_*.properties",
+            "**/gradle.properties",
+            "**/gradle-wrapper.properties",
+            "**/.gradle/**",
+            "**/build/**",
+        )
+    }
+}

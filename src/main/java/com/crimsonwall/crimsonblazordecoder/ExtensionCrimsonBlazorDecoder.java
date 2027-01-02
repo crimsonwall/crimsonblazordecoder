@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import javax.swing.ImageIcon;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -105,6 +106,9 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
 
     /** The ID of the session that the store holds. */
     private long loadedSessionId;
+
+    /** Shows if a session change was a save or an open. */
+    private final SessionData sessionData = new SessionData();
 
     /**
      * Active WebSocket proxies keyed by channel ID. Used to send modified packets back to the
@@ -191,6 +195,8 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
         database = db;
         try {
             tableBlazorMessage.databaseOpen(db.getDatabaseServer());
+            // A snapshot closes the database and opens it again, with no call to this method.
+            tableBlazorMessage.follow(db::getDatabaseServer);
         } catch (Exception e) {
             LOGGER.warn("Failed to connect the database table - persistence disabled", e);
             tableBlazorMessage.close();
@@ -202,6 +208,7 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
     public void postInit() {
         synchronized (messageStore) {
             loadedSessionId = sessionId(Model.getSingleton().getSession());
+            sessionData.remember(Model.getSingleton().getSession());
             hydrateMessages();
         }
     }
@@ -603,6 +610,7 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
      * @throws IllegalArgumentException if {@code editedJson} cannot be parsed
      * @throws IOException if the underlying WebSocket send fails
      * @throws IllegalStateException if the channel is not currently active
+     * @throws SendBlockedException if the ZAP mode or scope refuses the send
      */
     public void sendModifiedPacket(int channelId, String editedJson, boolean isBinary)
             throws IOException {
@@ -610,6 +618,15 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
         if (proxy == null) {
             throw new IllegalStateException(
                     "No active WebSocket connection found for channel " + channelId);
+        }
+        // Check the ZAP mode and scope before the send.
+        String blocked =
+                sendBlockKey(
+                        zapMode(),
+                        channelUrl(proxy, channelId),
+                        ExtensionCrimsonBlazorDecoder::isInScope);
+        if (blocked != null) {
+            throw new SendBlockedException(blocked);
         }
 
         BlazorPackEncoder encoder = new BlazorPackEncoder();
@@ -640,6 +657,85 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
                 channelId,
                 payload.length,
                 isBinary);
+    }
+
+    /** Tells the caller that the ZAP mode or scope refuses a send. */
+    public static final class SendBlockedException extends IllegalStateException {
+
+        private static final long serialVersionUID = 1L;
+
+        SendBlockedException(String messageKey) {
+            super(messageKey);
+        }
+
+        /** Returns the key of the message that gives the reason. */
+        public String getMessageKey() {
+            return getMessage();
+        }
+    }
+
+    /**
+     * Applies the send rule of the ZAP mode. This method has no side effects.
+     *
+     * @param mode the ZAP mode
+     * @param channelUrl the URL of the channel, or null when it is unknown
+     * @param inScope tells if an http or https URL is in scope
+     * @return the message key of the refusal, or null when the send is permitted
+     */
+    static String sendBlockKey(Control.Mode mode, String channelUrl, Predicate<String> inScope) {
+        if (mode == Control.Mode.safe) {
+            return PREFIX + ".modify.send.blocked.safe";
+        }
+        if (mode == Control.Mode.protect) {
+            // An unknown URL cannot be in scope.
+            if (channelUrl == null || channelUrl.isBlank() || !inScope.test(httpForm(channelUrl))) {
+                return PREFIX + ".modify.send.blocked.scope";
+            }
+        }
+        return null;
+    }
+
+    // The ZAP scope uses http and https addresses. Change ws and wss to those forms.
+    private static String httpForm(String url) {
+        if (url.regionMatches(true, 0, "ws://", 0, 5)) {
+            return "http://" + url.substring(5);
+        }
+        if (url.regionMatches(true, 0, "wss://", 0, 6)) {
+            return "https://" + url.substring(6);
+        }
+        return url;
+    }
+
+    private static Control.Mode zapMode() {
+        Control control = Control.getSingleton();
+        return control == null ? Control.Mode.standard : control.getMode();
+    }
+
+    private static boolean isInScope(String url) {
+        try {
+            return Model.getSingleton().getSession().isInScope(url);
+        } catch (RuntimeException e) {
+            // Refuse the send when the scope cannot be read.
+            LOGGER.debug("Cannot check the scope", e);
+            return false;
+        }
+    }
+
+    // Gets the URL from the channel data, then from the handshake. Returns null when unknown.
+    private String channelUrl(WebSocketProxy proxy, int channelId) {
+        try {
+            WebSocketChannelDTO channel = proxy.getDTO();
+            if (channel != null && channel.getUrl() != null && !channel.getUrl().isBlank()) {
+                return channel.getUrl();
+            }
+            HistoryReference handshake = findHandshake(channelId);
+            if (handshake != null && handshake.getURI() != null) {
+                return handshake.getURI().toString();
+            }
+        } catch (RuntimeException e) {
+            LOGGER.debug("Cannot read the URL of channel {}", channelId, e);
+        }
+        return null;
     }
 
     /** Cached icon to avoid repeated loading. */
@@ -772,8 +868,9 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
             }
             synchronized (store) {
                 long id = sessionId(session);
-                // A save keeps the session ID. A new or opened session has a different ID.
-                if (id != loadedSessionId) {
+                // A save keeps the data. An open of a "Save as" copy or of its original can
+                // keep the session ID.
+                if (id != loadedSessionId || !sessionData.isSame(session)) {
                     loadedSessionId = id;
                     nextSessionGeneration();
                     store.discardPendingAlerts();
@@ -793,6 +890,8 @@ public class ExtensionCrimsonBlazorDecoder extends ExtensionAdaptor {
         public void sessionAboutToChange(Session session) {
             // Stop a bulk decode before ZAP opens the other database.
             nextSessionGeneration();
+            // ZAP can give null here. Read the session that is open now.
+            sessionData.remember(Model.getSingleton().getSession());
         }
 
         @Override

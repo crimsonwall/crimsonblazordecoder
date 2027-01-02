@@ -1839,6 +1839,10 @@ public class CrimsonBlazorDecoderPanel extends AbstractPanel
                                     Constant.messages.getString(
                                             "crimsonblazordecoder.modify.send.success");
                             statusColor = new Color(152, 195, 127); // green
+                        } catch (ExtensionCrimsonBlazorDecoder.SendBlockedException ex) {
+                            // The ZAP mode or scope refused the send. Show the reason.
+                            statusText = Constant.messages.getString(ex.getMessageKey());
+                            statusColor = Color.RED;
                         } catch (IllegalStateException ex) {
                             statusText =
                                     Constant.messages.getString(

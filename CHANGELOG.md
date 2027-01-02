@@ -2,6 +2,19 @@
 
 All notable changes to this add-on will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- MCP tools for AI clients. They load only when the ZAP MCP add-on is installed. Results are redacted.
+
+### Fixed
+
+- Messages that arrive after "Snapshot session" are saved.
+- Alert memory of a "Save as" copy does not stay when you open the original again.
+- "Send to Server" obeys the ZAP mode. Safe mode refuses the send.
+- Protected mode refuses a send to a URL that is unknown or not in scope. The Modify tab shows the reason.
+
 ## [2.0.2] - 2026-12-31
 
 ### Fixed
